@@ -1,0 +1,101 @@
+# lhdcv5
+
+Rust implementation of the LHDC v5 Bluetooth A2DP encoder with lossless (`LLESS`) and uncompressed raw (`LLESS_RAW`) support, hybrid VBR/ABR switching, and a PipeWire/AOSP-compatible `liblhdcv5.so` C ABI.
+
+## Layout
+
+```text
+├── build.rs                      # Emits cdylib SONAME=liblhdcv5.so
+├── Cargo.toml                    # Crate config (cdylib, rlib, staticlib; rust >= 1.82)
+├── include/lhdcv5BT.h            # Public C ABI header
+├── lhdcv5.pc.in                  # pkg-config template (-llhdcv5)
+├── docs/
+│   ├── LOSSLESS_SPEC.md          # Bitstream, LPC, Rice/range coder, header, and scrambling spec
+│   └── INTEGRATION_SPEC.md       # C ABI contract, bitrate tables, ABR/VBR state machine, PipeWire notes
+├── src/
+│   ├── lib.rs                    # Crate root and env_logger init
+│   ├── ffi.rs                    # lhdcv5BT_* and lhdcv5_enc_ffi_* C ABI entry points
+│   ├── lhdc_api.rs               # Public Rust encoder wrapper
+│   ├── lhdc_api/
+│   │   ├── cirbuf.rs             # Circular packet buffer
+│   │   └── lhdc_api_internal.rs  # 15-entry bitrate tables, packetizer, AbrVbrState controller
+│   ├── enc/
+│   │   ├── context.rs            # Encoder state and lossless runtime flags
+│   │   ├── process.rs            # Frame dispatch (compressed lossless, LLESS_RAW, lossy MDCT fallback)
+│   │   └── process/tables.rs     # Quantization and MDCT tables
+│   └── lhdc_enc/
+│       ├── lhdc_enc_header.rs    # v1 (10-bit) and v2 (13-bit) frame header builders and rewriters
+│       ├── lhdc_enc_freq_process.rs
+│       ├── lhdc_enc_workspace.rs
+│       └── lossless/             # mod.rs, arith.rs, dataout.rs, lpc.rs, nbyte_esti.rs, raw.rs
+├── tests/
+│   ├── ffi_abi.rs                # C ABI, handle lifecycle, error code, and PipeWire-style call checks
+│   ├── lossless_roundtrip.rs     # Encode/decode bit-exact roundtrip and fallback recovery checks
+│   ├── oracle_parity.rs          # Parity checks against reference bitstream expectations
+│   ├── oracle_vectors.rs         # Decoder verification against 36 golden vectors
+│   └── common/                   # Shared test decoder, signal generators, vector loader
+└── tools/
+    ├── oracle_driver.c           # C harness for offline ARM64 reference binary runs
+    ├── oracle_encode.py          # Compiles oracle_driver on demand and generates golden vectors
+    ├── verify_spec_decode.py     # Standalone Python decoder for manifest.json vector verification
+    └── vectors/                  # 36 golden PCM/encoded vector pairs and manifest.json
+```
+
+## Build
+
+```sh
+cargo build --release
+```
+
+Outputs `target/release/liblhdcv5.so` (`SONAME=liblhdcv5.so`), `liblhdcv5.rlib`, and `liblhdcv5.a`.
+
+### pkg-config and C header
+
+Generate `lhdcv5.pc` from `lhdcv5.pc.in` for your target prefix (for example `/usr`):
+
+```sh
+sed -e 's|@prefix@|/usr|g' \
+    -e 's|@exec_prefix@|${prefix}|g' \
+    -e 's|@libdir@|${prefix}/lib|g' \
+    -e 's|@includedir@|${prefix}/include/lhdcv5|g' \
+    -e 's|@VERSION@|0.1.0|g' \
+    lhdcv5.pc.in > lhdcv5.pc
+```
+
+Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `includedir`, and `lhdcv5.pc` into `pkgconfig`.
+
+### C ABI overview
+
+`include/lhdcv5BT.h` keeps existing PipeWire `lhdcv5BT_*` symbols compatible while enabling lossless extensions:
+
+- `lhdcv5BT_init_encoder` uses the 7-parameter AOSP/PipeWire layout and interprets the 7th slot (`is_lossless_enable`) directly (`0` preserves lossy-only encoding).
+- `lhdcv5BT_init_encoder_ex` accepts the 8-parameter layout with explicit `frame_duration` (`25` for 2.5 ms, `50` for 5.0 ms, `100` for 10 ms).
+- Lossless and MTU controls: `lhdcv5BT_set_lossless_enable`, `lhdcv5BT_get_lossless_status`, `lhdcv5BT_set_lossless_raw_enable`, `lhdcv5BT_get_lossless_raw_enabled`, and `lhdcv5BT_set_current_mtu`.
+- `lhdcv5BT_encode` writes into `p_out_buf[..out_buf_bytes]` and returns `LHDC_FRET_BUF_NOT_ENOUGH` (`-11`) if `out_buf_bytes` is too small without mutating queued input frames.
+
+## Verification
+
+Run formatting, lints, unit tests, and integration tests:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --release
+```
+
+Run standalone vector verification (no ARM64 emulator required):
+
+```sh
+python3 tools/verify_spec_decode.py
+```
+
+Regenerating `tools/vectors/` via `tools/oracle_encode.py --generate-vectors` compiles `tools/oracle_driver.c` with `aarch64-linux-gnu-gcc` and runs the reference shared library under `qemu-aarch64-static`.
+
+## Documentation
+
+- [LOSSLESS_SPEC.md](docs/LOSSLESS_SPEC.md): capability gates, header v1/v2 packing, byte-scrambling transform, LPC prediction, Golomb-Rice/range coding, and lossy fallback recovery.
+- [INTEGRATION_SPEC.md](docs/INTEGRATION_SPEC.md): C ABI signatures, 15-entry VBR bitrate tables, `frame_per_packet` math, ABR/VBR state transitions, and module mapping.
+
+## License
+
+Licensed under GNU GPL v3.0 or later ([LICENSE](LICENSE)). Upstream AOSP-derived files keep their Apache-2.0 notices and `src/kiss_fft.rs` retains its BSD-3-Clause notice; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
