@@ -261,7 +261,8 @@ Base crate: `vendor_ref/aosp-liblhdcv5/aosp/` (`Cargo.toml`, `src/lib.rs`, `src/
     │   └── process.rs               # Raised bitrate limit (6_400_000), lossless branch, raw PCM pack, header rewrite
     └── lhdc_enc/
         ├── lhdc_enc_header.rs       # Fixed 0x3ff mask in v1, enc_process_header_v2, enc_modify_enc_frm_len_header_v2
-        ├── lhdc_enc_workspace.rs    # Workspace extensions for lossless buffers
+        ├── lhdc_enc_workspace.rs    # Workspace extensions for lossless buffers and per-channel masking history
+        ├── perceptual.rs            # Bark/SFM/ATH psychoacoustics, beam-search ADM, exact rate control, RDO/deadzone
         └── lossless/
             ├── mod.rs               # LosslessEncoder entry point, frame-fit check, LPC/entropy dispatch
             ├── arith.rs             # Multi-level asymmetric Golomb-Rice / range coder bitpacker
@@ -284,3 +285,11 @@ Match `liblhdcv5.so` bit-for-bit across all four encoding paths:
    - `LLESS_RAW` frames do not set a distinct header flag bit (`VERSION = 1` in both `0x05b5` and `0x05e0`, `0x0690` and `0x06d0`), and `encoded_data_encrypt` runs on the first 8 bytes of each raw channel. When `raw_mode_enabled` is set, raw vs compressed lossless frames are distinguished by per-channel length (`new_len == ((bits + 7) >> 3) * samples_per_frame`), whereas compressed lossless vs lossy fallback uses bit `0` (MSB of byte `0` of unscrambled channel bytes: `1` = lossless, `0` = lossy MDCT).
 4. **Lossless raw per-channel header (`lhdc_v5_enc_encode_hdr_per_ch`, `0x23350`)**:
    - Triggered when `lhdcv5_encoder_encode` receives `arg8 != 0` (`is_hdr_per_ch`; `lhdcv5_util_enc_process` at `0x0ede4` passes `0` in V5.2.5). Writes v1 header before `ch0` and duplicates it before `ch1` (`[hdr][ch0][hdr][ch1]`), returning `(hdr_size + ch_len) * ch_num`.
+
+### 4.4 Perceptual lossy pipeline (`perceptual.rs`)
+
+Lossy frames emit standard LHDC v5 syntax decodable by stock firmware while replacing the stock AOSP/Savitech lossy heuristics:
+- **Lossless gate isolation**: `mdct_and_avg_eng` computes MDCT bins into per-channel `raw_mdct[ch]` and runs stock `cal_avg_eng` so `lossy_fdata_ave <= segment_eng` gating stays unchanged; perceptual shaping runs only on lossy channels.
+- **Psychoacoustic model & beam-search ADM**: computes physical-Hz Bark bands (`khz` actual vs `khz_calc`, skipping inactive 5 ms tail bands above `pixel_num`), asymmetric Bark spreading, SFM tonality, ISO 226/Terhardt ATH, temporal post-masking, and transient onset boosts, then searches `(first_idx in 8..=22, jump[])` through the exact `ADM -> zero-mean -> 4-tap moving_average -> clamp` decoder operator.
+- **Exact rate control & refinement**: `measure_lossy_channel_bits` bisects `offset_size` against exact `arith::Encoder` byte cost (testing `symbol_flag` in `{0, 1}`, optimizing `init_bn`, applying `jump_level_top` for both 16-bit and 24-bit, and pulling `valid` cutoff down smoothly under bit starvation), and `lhdc_enc_lossy_nbyte_out` writes overflow-free 1-bit `u64` refinement bits plus exact tail zero-padding.
+- **Verification (`tests/lossy_quality.rs`, `tests/common/lossy_decoder.rs`)**: standalone Rust lossy decoder validated against all 14 Savitech ARM64 oracle lossy vectors (`0` desyncs) and 156-row benchmark suites (`44.1 / 48 / 96 kHz`, `16 / 24-bit`, `160–1000 kbps`; mean `+4.96 dB` global SNR, `-3.82 dB` NMR on `48 kHz 160–500 kbps` non-tone signals, `-10.16 dB` NMR on `96 kHz 24-bit` non-tone signals, `< 0.33 ms/frame` in release).

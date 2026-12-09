@@ -73,6 +73,7 @@ Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `
 - `lhdcv5BT_set_bitrate_bps` sets continuous bps targets clamped to `[table[min]*1000, table[max]*1000]` (preserving `lhdcv5BT_get_bitrate` in kbps) and defers frame-size/packetizer and lossless transitions to packet boundaries.
 - Lossless and MTU controls: `lhdcv5BT_set_lossless_enable`, `lhdcv5BT_get_lossless_status`, `lhdcv5BT_set_lossless_raw_enable`, `lhdcv5BT_get_lossless_raw_enabled`, and `lhdcv5BT_set_current_mtu`.
 - `lhdcv5BT_encode` writes into `p_out_buf[..out_buf_bytes]` and returns `LHDC_FRET_BUF_NOT_ENOUGH` (`-11`) if `out_buf_bytes` is too small without mutating queued input frames.
+- Lossy encoding (`src/lhdc_enc/perceptual.rs`) keeps stock Savitech decoder framing while replacing the AOSP heuristic curve with Bark-band masking (SFM tonality, ISO 226 ATH, temporal post-masking, transient boost), beam-search ADM envelope selection, exact `arith::Encoder` rate-control bisection, dynamic bandwidth cutoff below 320 kbps, and overflow-free 1-bit refinement.
 
 ## Verification
 
