@@ -1,0 +1,5 @@
+target/
+vendor_ref/
+__pycache__/
+lhdcv5.pc
+tools/oracle_driver

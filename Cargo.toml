@@ -1,0 +1,27 @@
+[package]
+name = "lhdcv5"
+version = "0.1.0"
+rust-version = "1.82"
+edition = "2021"
+description = "LHDC v5 Bluetooth A2DP encoder with lossless and hybrid VBR support"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/gimgiwer/lhdcv5-lossless-rs"
+build = "build.rs"
+
+[dependencies]
+env_logger = "0.10.2"
+libc = "0.2"
+log = "0.4.27"
+thiserror = "2.0.11"
+zerocopy = { version = "0.8.14", features = ["derive"] }
+
+[lib]
+crate-type = ["cdylib", "rlib", "staticlib"]
+
+[profile.dev]
+overflow-checks = false
+opt-level = 0
+
+[profile.release]
+overflow-checks = false
+opt-level = 3
