@@ -70,6 +70,7 @@ extern "C" {
     ) -> StatusLhdcBt;
     fn lhdcv5BT_get_bitrate(handle: HandleLhdcBt, bitrate: *mut u32) -> StatusLhdcBt;
     fn lhdcv5BT_set_bitrate(handle: HandleLhdcBt, bitrate_inx: u32) -> StatusLhdcBt;
+    fn lhdcv5BT_set_bitrate_bps(handle: HandleLhdcBt, bitrate_bps: u32) -> StatusLhdcBt;
     fn lhdcv5BT_set_max_bitrate(handle: HandleLhdcBt, max_bitrate_inx: u32) -> StatusLhdcBt;
     fn lhdcv5BT_set_min_bitrate(handle: HandleLhdcBt, min_bitrate_inx: u32) -> StatusLhdcBt;
     fn lhdcv5BT_adjust_bitrate(handle: HandleLhdcBt, queue_len: u32) -> StatusLhdcBt;
@@ -1439,5 +1440,1124 @@ fn ffi_release_timing_under_half_ms_per_5ms_frame() {
             avg_ms < 0.5,
             "release-mode encode too slow: {avg_ms:.4} ms/frame >= 0.5 ms"
         );
+    }
+}
+
+#[test]
+fn ffi_set_bitrate_bps_granularity_headers_and_clamping() {
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(ptr::null_mut(), 600_000),
+            LHDC_FRET_INVALID_HANDLE_CB
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(1usize as HandleLhdcBt, 600_000),
+            LHDC_FRET_INVALID_HANDLE_CB
+        );
+    }
+
+    let g = HandleGuard::new();
+    let pcm_48k_16b = pack_pcm(&sine_stereo(1, 240, 16, 440.0, 880.0, 0.3), 16);
+    let mut out = [0u8; 4096];
+
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                g.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_LOW,
+                1023,
+                LHDC_ENC_INTERVAL_20MS,
+                0,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g.as_ptr(), 0),
+            LHDC_FRET_INVALID_INPUT_PARAM
+        );
+
+        // Lossy-only mode (lossless=0): 600k..1000k must produce exact per-ch frame lengths and stay lossy
+        for (bps, expected_kbps, expected_ch_len) in [
+            (600_000u32, 600u32, 187usize),
+            (603_200, 603, 188),
+            (700_000, 700, 218),
+            (800_000, 800, 250),
+            (900_000, 900, 281),
+            (1_000_000, 1000, 312),
+        ] {
+            assert_eq!(lhdcv5BT_set_bitrate_bps(g.as_ptr(), bps), LHDC_FRET_SUCCESS);
+            let mut br = 0u32;
+            let mut status = 99u32;
+            assert_eq!(lhdcv5BT_get_bitrate(g.as_ptr(), &mut br), LHDC_FRET_SUCCESS);
+            assert_eq!(br, expected_kbps);
+            assert_eq!(
+                lhdcv5BT_get_lossless_status(g.as_ptr(), &mut status),
+                LHDC_FRET_SUCCESS
+            );
+            assert_eq!(status, 0, "lossless=0 must keep lossless_status=0 at {bps}");
+
+            let mut out_bytes = 0u32;
+            let mut out_frames = 0u32;
+            let mut flushed = false;
+            for _ in 0..4 {
+                assert_eq!(
+                    lhdcv5BT_encode(
+                        g.as_ptr(),
+                        pcm_48k_16b.as_ptr().cast::<c_void>(),
+                        pcm_48k_16b.len() as u32,
+                        out.as_mut_ptr(),
+                        out.len() as u32,
+                        &mut out_bytes,
+                        &mut out_frames,
+                    ),
+                    LHDC_FRET_SUCCESS
+                );
+                if out_frames > 0 {
+                    let expected_frame = 2 + 2 * expected_ch_len;
+                    assert_eq!(out_bytes as usize, expected_frame * out_frames as usize);
+                    let hdr = u16::from_le_bytes([out[0], out[1]]);
+                    assert_eq!((hdr & 0x03ff) as usize, expected_ch_len);
+                    flushed = true;
+                    break;
+                }
+            }
+            assert!(flushed, "expected flushed packet at {bps} bps");
+        }
+
+        // Clamping below min (64k) and above max (1400k, or capped by set_max_bitrate)
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g.as_ptr(), 25_000),
+            LHDC_FRET_SUCCESS
+        );
+        let mut br = 0u32;
+        assert_eq!(lhdcv5BT_get_bitrate(g.as_ptr(), &mut br), LHDC_FRET_SUCCESS);
+        assert_eq!(br, 64);
+
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g.as_ptr(), 5_000_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(lhdcv5BT_get_bitrate(g.as_ptr(), &mut br), LHDC_FRET_SUCCESS);
+        assert_eq!(br, 1400);
+
+        assert_eq!(
+            lhdcv5BT_set_max_bitrate(g.as_ptr(), LHDC_QUALITY_HIGH1),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(lhdcv5BT_get_bitrate(g.as_ptr(), &mut br), LHDC_FRET_SUCCESS);
+        assert_eq!(br, 1000);
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g.as_ptr(), 1_200_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(lhdcv5BT_get_bitrate(g.as_ptr(), &mut br), LHDC_FRET_SUCCESS);
+        assert_eq!(br, 1000);
+
+        // Moving from intermediate 600 kbps to indexed HIGH (7 = 900 kbps) must update both bitrate and encoded frame length (187 -> 281)
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g.as_ptr(), 600_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(lhdcv5BT_get_bitrate(g.as_ptr(), &mut br), LHDC_FRET_SUCCESS);
+        assert_eq!(br, 600);
+        let mut out_bytes = 0u32;
+        let mut out_frames = 0u32;
+        for _ in 0..4 {
+            assert_eq!(
+                lhdcv5BT_encode(
+                    g.as_ptr(),
+                    pcm_48k_16b.as_ptr().cast::<c_void>(),
+                    pcm_48k_16b.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut out_bytes,
+                    &mut out_frames,
+                ),
+                LHDC_FRET_SUCCESS
+            );
+            if out_frames > 0 {
+                assert_eq!(u16::from_le_bytes([out[0], out[1]]) & 0x03ff, 187);
+                break;
+            }
+        }
+        assert!(out_frames > 0);
+        assert_eq!(
+            lhdcv5BT_set_target_bitrate_inx(g.as_ptr(), 7),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(lhdcv5BT_get_bitrate(g.as_ptr(), &mut br), LHDC_FRET_SUCCESS);
+        assert_eq!(br, 900);
+        out_frames = 0;
+        for _ in 0..4 {
+            assert_eq!(
+                lhdcv5BT_encode(
+                    g.as_ptr(),
+                    pcm_48k_16b.as_ptr().cast::<c_void>(),
+                    pcm_48k_16b.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut out_bytes,
+                    &mut out_frames,
+                ),
+                LHDC_FRET_SUCCESS
+            );
+            if out_frames > 0 {
+                assert_eq!(u16::from_le_bytes([out[0], out[1]]) & 0x03ff, 281);
+                break;
+            }
+        }
+        assert!(out_frames > 0);
+
+        // Sub-kbps min floor clamping: min=LOW (400k) -> 399_600 clamps up to 400_000 (125 B/ch)
+        assert_eq!(
+            lhdcv5BT_set_min_bitrate(g.as_ptr(), LHDC_QUALITY_LOW),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g.as_ptr(), 399_600),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(lhdcv5BT_get_bitrate(g.as_ptr(), &mut br), LHDC_FRET_SUCCESS);
+        assert_eq!(br, 400);
+        out_frames = 0;
+        for _ in 0..4 {
+            assert_eq!(
+                lhdcv5BT_encode(
+                    g.as_ptr(),
+                    pcm_48k_16b.as_ptr().cast::<c_void>(),
+                    pcm_48k_16b.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut out_bytes,
+                    &mut out_frames,
+                ),
+                LHDC_FRET_SUCCESS
+            );
+            if out_frames > 0 {
+                assert_eq!(u16::from_le_bytes([out[0], out[1]]) & 0x03ff, 125);
+                break;
+            }
+        }
+        assert!(out_frames > 0);
+    }
+
+    // 192 kHz / S24 / lossless=1 clamps above 1_400_000 and keeps lossless disabled
+    let g192 = HandleGuard::new();
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                g192.as_ptr(),
+                LHDC_SR_192000HZ,
+                LHDCBT_SMPL_FMT_S24,
+                LHDC_QUALITY_LOW,
+                2089,
+                LHDC_ENC_INTERVAL_20MS,
+                1,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g192.as_ptr(), 2_000_000),
+            LHDC_FRET_SUCCESS
+        );
+        let mut br = 0u32;
+        let mut status = 99u32;
+        assert_eq!(
+            lhdcv5BT_get_bitrate(g192.as_ptr(), &mut br),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(br, 1400);
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(g192.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 0);
+    }
+
+    // 44.1 kHz continuous bps check (600_000 -> 204 B/ch)
+    let g44 = HandleGuard::new();
+    let pcm_44k = pack_pcm(&sine_stereo(1, 240, 16, 440.0, 880.0, 0.25), 16);
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                g44.as_ptr(),
+                44100,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_LOW,
+                1023,
+                LHDC_ENC_INTERVAL_20MS,
+                0,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g44.as_ptr(), 600_000),
+            LHDC_FRET_SUCCESS
+        );
+        let mut out_bytes = 0u32;
+        let mut out_frames = 0u32;
+        for _ in 0..4 {
+            assert_eq!(
+                lhdcv5BT_encode(
+                    g44.as_ptr(),
+                    pcm_44k.as_ptr().cast::<c_void>(),
+                    pcm_44k.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut out_bytes,
+                    &mut out_frames,
+                ),
+                LHDC_FRET_SUCCESS
+            );
+            if out_frames > 0 {
+                let hdr = u16::from_le_bytes([out[0], out[1]]);
+                assert_eq!((hdr & 0x03ff) as usize, 204);
+                break;
+            }
+        }
+        assert!(out_frames > 0);
+    }
+}
+
+#[test]
+fn ffi_set_bitrate_bps_midstream_fpp_switch_and_lossless_threshold() {
+    // 1. Mid-stream 500_000 (2 frames/pkt) <-> 600_000 (1 frame/pkt) on 2-DH5 MTU=665
+    let g = HandleGuard::new();
+    let pcm_16b = pack_pcm(&sine_stereo(1, 240, 16, 440.0, 660.0, 0.35), 16);
+    let mut out = [0u8; 4096];
+    let mut out_bytes = 0u32;
+    let mut out_frames = 0u32;
+
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                g.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_LOW,
+                665,
+                LHDC_ENC_INTERVAL_20MS,
+                0,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g.as_ptr(), 500_000),
+            LHDC_FRET_SUCCESS
+        );
+
+        // Frame 1 queues in cbuf (frame_per_packet = 2 at 500k -> 314*2 = 628 <= 665)
+        assert_eq!(
+            lhdcv5BT_encode(
+                g.as_ptr(),
+                pcm_16b.as_ptr().cast::<c_void>(),
+                pcm_16b.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 0);
+        assert_eq!(out_bytes, 0);
+
+        // Switch mid-packet to 600_000 (376 B/frame -> 1 frame/pkt on 665 B MTU)
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g.as_ptr(), 600_000),
+            LHDC_FRET_SUCCESS
+        );
+
+        // Frame 2 completes the old 500k 2-frame packet without exceeding MTU=665
+        assert_eq!(
+            lhdcv5BT_encode(
+                g.as_ptr(),
+                pcm_16b.as_ptr().cast::<c_void>(),
+                pcm_16b.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 2);
+        assert_eq!(out_bytes, 628);
+        assert!(out_bytes <= 665);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]) & 0x03ff, 156);
+        assert_eq!(u16::from_le_bytes([out[314], out[315]]) & 0x03ff, 156);
+
+        // Frame 3 switches cleanly to 600k (1 frame/pkt, 187 B/ch)
+        assert_eq!(
+            lhdcv5BT_encode(
+                g.as_ptr(),
+                pcm_16b.as_ptr().cast::<c_void>(),
+                pcm_16b.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 1);
+        assert_eq!(out_bytes, 376);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]) & 0x03ff, 187);
+
+        // Switch back 600k -> 500k (2 frames/pkt)
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(g.as_ptr(), 500_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_encode(
+                g.as_ptr(),
+                pcm_16b.as_ptr().cast::<c_void>(),
+                pcm_16b.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 0);
+        assert_eq!(
+            lhdcv5BT_encode(
+                g.as_ptr(),
+                pcm_16b.as_ptr().cast::<c_void>(),
+                pcm_16b.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 2);
+        assert_eq!(out_bytes, 628);
+    }
+
+    // 2. S16 lossless threshold (900_000) vs lossy AIMD below 900_000
+    let gs16 = HandleGuard::new();
+    let sine16 = sine_stereo(2, 240, 16, 440.0, 880.0, 0.05);
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                gs16.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_LOW,
+                1023,
+                LHDC_ENC_INTERVAL_20MS,
+                1,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        let mut status = 99u32;
+        for bps in [600_000u32, 800_000, 896_800] {
+            assert_eq!(
+                lhdcv5BT_set_bitrate_bps(gs16.as_ptr(), bps),
+                LHDC_FRET_SUCCESS
+            );
+            assert_eq!(
+                lhdcv5BT_get_lossless_status(gs16.as_ptr(), &mut status),
+                LHDC_FRET_SUCCESS
+            );
+            assert_eq!(status, 0, "S16 {bps} bps must stay lossy");
+        }
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gs16.as_ptr(), 900_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(gs16.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 1, "S16 900_000 bps must activate lossless");
+        let params16 = StreamParams {
+            sr: 48000,
+            bps: 16,
+            interval: 50,
+            raw_mode: false,
+            lossless_enable: true,
+        };
+        let mut got_ll16 = false;
+        for f in 0..2 {
+            let pcm_s16 = pack_pcm(&sine16[f * 480..(f + 1) * 480], 16);
+            assert_eq!(
+                lhdcv5BT_encode(
+                    gs16.as_ptr(),
+                    pcm_s16.as_ptr().cast::<c_void>(),
+                    pcm_s16.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut out_bytes,
+                    &mut out_frames,
+                ),
+                LHDC_FRET_SUCCESS
+            );
+            assert_eq!(out_frames, 1);
+            let dec = decode_packet(&out[..out_bytes as usize], 1, &params16).unwrap();
+            if dec[0].all_lossless() {
+                got_ll16 = true;
+            }
+        }
+        assert!(got_ll16, "expected lossless frame at S16 900_000 bps");
+    }
+
+    // 3. S24 48kHz lossless threshold (1_350_000) vs lossy intermediate (900k / 1000k / 1340k)
+    let gs24 = HandleGuard::new();
+    let sine24 = sine_stereo(2, 240, 24, 500.0, 1200.0, 0.005);
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                gs24.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S24,
+                LHDC_QUALITY_LOW,
+                1023,
+                LHDC_ENC_INTERVAL_20MS,
+                1,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        let mut status = 99u32;
+        for bps in [600_000u32, 900_000, 1_000_000, 1_340_000] {
+            assert_eq!(
+                lhdcv5BT_set_bitrate_bps(gs24.as_ptr(), bps),
+                LHDC_FRET_SUCCESS
+            );
+            assert_eq!(
+                lhdcv5BT_get_lossless_status(gs24.as_ptr(), &mut status),
+                LHDC_FRET_SUCCESS
+            );
+            assert_eq!(status, 0, "S24 {bps} bps must stay lossy below 1_350_000");
+        }
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gs24.as_ptr(), 1_350_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(gs24.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 1, "S24 1_350_000 bps must activate lossless");
+        let params24 = StreamParams {
+            sr: 48000,
+            bps: 24,
+            interval: 50,
+            raw_mode: false,
+            lossless_enable: true,
+        };
+        let mut got_ll24 = false;
+        for f in 0..2 {
+            let pcm_s24 = pack_pcm(&sine24[f * 480..(f + 1) * 480], 24);
+            assert_eq!(
+                lhdcv5BT_encode(
+                    gs24.as_ptr(),
+                    pcm_s24.as_ptr().cast::<c_void>(),
+                    pcm_s24.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut out_bytes,
+                    &mut out_frames,
+                ),
+                LHDC_FRET_SUCCESS
+            );
+            assert_eq!(out_frames, 1);
+            let dec = decode_packet(&out[..out_bytes as usize], 1, &params24).unwrap();
+            if dec[0].all_lossless() {
+                assert_eq!(
+                    dec[0].channels[0].pcm.as_deref().unwrap(),
+                    frame_ch(&sine24, 240, f, 0).as_slice()
+                );
+                got_ll24 = true;
+            }
+        }
+        assert!(got_ll24, "expected lossless frame at S24 1_350_000 bps");
+
+        // Drop back below 1_350_000 -> lossless_status returns to 0 and emits lossy frame
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gs24.as_ptr(), 1_000_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(gs24.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 0);
+        let pcm_s24 = pack_pcm(&sine24[0..480], 24);
+        for _ in 0..4 {
+            assert_eq!(
+                lhdcv5BT_encode(
+                    gs24.as_ptr(),
+                    pcm_s24.as_ptr().cast::<c_void>(),
+                    pcm_s24.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut out_bytes,
+                    &mut out_frames,
+                ),
+                LHDC_FRET_SUCCESS
+            );
+            if out_frames > 0 {
+                assert_eq!(u16::from_le_bytes([out[0], out[1]]) & 0x03ff, 312);
+                break;
+            }
+        }
+        assert!(out_frames > 0);
+    }
+
+    // 4. 96 kHz S24 threshold (2_700_000) vs 1_000_000
+    let gs96 = HandleGuard::new();
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder_ex(
+                gs96.as_ptr(),
+                LHDC_SR_96000HZ,
+                LHDCBT_SMPL_FMT_S24,
+                LHDC_FRAME_5MS,
+                LHDC_QUALITY_LOW,
+                2820,
+                LHDC_ENC_INTERVAL_20MS,
+                1,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        let mut status = 99u32;
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gs96.as_ptr(), 1_000_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(gs96.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 0);
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gs96.as_ptr(), 2_700_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(gs96.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 1);
+    }
+
+    // 5. set_max_bitrate(LOW) clears lossless_status after set_bitrate_bps(1_000_000);
+    //    AUTO mode with is_lless_on == 0 keeps lossless_status == 0 on set_max_bitrate(HIGH2)
+    let gcap = HandleGuard::new();
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                gcap.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_LOW,
+                1023,
+                LHDC_ENC_INTERVAL_20MS,
+                1,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        let mut status = 99u32;
+        let mut br = 0u32;
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gcap.as_ptr(), 1_000_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(gcap.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 1);
+        assert_eq!(
+            lhdcv5BT_set_max_bitrate(gcap.as_ptr(), LHDC_QUALITY_LOW),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_bitrate(gcap.as_ptr(), &mut br),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(br, 400);
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(gcap.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 0);
+
+        let gauto = HandleGuard::new();
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                gauto.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_AUTO,
+                1023,
+                LHDC_ENC_INTERVAL_20MS,
+                1,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        // Set ABR default to HIGH5 (1400k) and re-select AUTO: target_bitrate_bps=1_400_000, quality_status=AUTO, is_lless_on=0
+        assert_eq!(
+            lhdcv5BT_set_abr_default_bitrate_inx(gauto.as_ptr(), LHDC_QUALITY_HIGH5),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate(gauto.as_ptr(), LHDC_QUALITY_AUTO),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_bitrate(gauto.as_ptr(), &mut br),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(br, 1400);
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(gauto.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 0);
+        // Now set_max_bitrate(HIGH2=1100k) actually hits target_bitrate_bps > upd_max_bps (:843) and clamps to 1100 while keeping is_lless_on=0
+        assert_eq!(
+            lhdcv5BT_set_max_bitrate(gauto.as_ptr(), LHDC_QUALITY_HIGH2),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_bitrate(gauto.as_ptr(), &mut br),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(br, 1100);
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(gauto.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 0);
+
+        // Same AUTO pre-promotion check for set_min_bitrate clamping up (LOW0 64k -> LOW 400k)
+        let gauto_min = HandleGuard::new();
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                gauto_min.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_AUTO,
+                1023,
+                LHDC_ENC_INTERVAL_20MS,
+                1,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_abr_default_bitrate_inx(gauto_min.as_ptr(), LHDC_QUALITY_LOW0),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate(gauto_min.as_ptr(), LHDC_QUALITY_AUTO),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_bitrate(gauto_min.as_ptr(), &mut br),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(br, 64);
+        assert_eq!(
+            lhdcv5BT_set_min_bitrate(gauto_min.as_ptr(), LHDC_QUALITY_LOW),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_get_bitrate(gauto_min.as_ptr(), &mut br),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(br, 400);
+        assert_eq!(
+            lhdcv5BT_get_lossless_status(gauto_min.as_ptr(), &mut status),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(status, 0);
+    }
+
+    // 6. Mid-packet lossless threshold crossing (500k -> 900k and 900k -> 600k with fpp == 2 on interval=10, MTU=2000)
+    let gmix = HandleGuard::new();
+    let sine_mix = sine_stereo(4, 240, 16, 440.0, 880.0, 0.05);
+    let params_ll16 = StreamParams {
+        sr: 48000,
+        bps: 16,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: true,
+    };
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                gmix.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_LOW,
+                2000,
+                10,
+                1,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gmix.as_ptr(), 500_000),
+            LHDC_FRET_SUCCESS
+        );
+        let f0 = pack_pcm(&sine_mix[0..480], 16);
+        let f1 = pack_pcm(&sine_mix[480..960], 16);
+        let f2 = pack_pcm(&sine_mix[960..1440], 16);
+        let f3 = pack_pcm(&sine_mix[1440..1920], 16);
+
+        // Queue frame 1 at 500k (lossy, fpp=2)
+        assert_eq!(
+            lhdcv5BT_encode(
+                gmix.as_ptr(),
+                f0.as_ptr().cast::<c_void>(),
+                f0.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 0);
+
+        // Cross up into lossless mid-packet (500k -> 900k)
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gmix.as_ptr(), 900_000),
+            LHDC_FRET_SUCCESS
+        );
+
+        // Frame 2 must flush queued 2-frame packet purely as 500k lossy (156 B/ch * 2)
+        assert_eq!(
+            lhdcv5BT_encode(
+                gmix.as_ptr(),
+                f1.as_ptr().cast::<c_void>(),
+                f1.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 2);
+        assert_eq!(out_bytes, 628);
+        let dec_500 = decode_packet(&out[..out_bytes as usize], 2, &params_ll16).unwrap();
+        assert!(dec_500.iter().all(|f| f.all_lossy()));
+
+        // Next 2 frames switch atomically to 900k lossless (281 B/ch * 2)
+        assert_eq!(
+            lhdcv5BT_encode(
+                gmix.as_ptr(),
+                f2.as_ptr().cast::<c_void>(),
+                f2.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 0);
+        assert_eq!(
+            lhdcv5BT_encode(
+                gmix.as_ptr(),
+                f3.as_ptr().cast::<c_void>(),
+                f3.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 2);
+        assert_eq!(out_bytes, 1128);
+        let dec_900 = decode_packet(&out[..out_bytes as usize], 2, &params_ll16).unwrap();
+        assert!(dec_900.iter().all(|f| f.all_lossless()));
+
+        // Now queue 1 lossless frame at 900k, then drop mid-packet to 600k lossy
+        assert_eq!(
+            lhdcv5BT_encode(
+                gmix.as_ptr(),
+                f2.as_ptr().cast::<c_void>(),
+                f2.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 0);
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gmix.as_ptr(), 600_000),
+            LHDC_FRET_SUCCESS
+        );
+
+        // Frame completes the queued 900k lossless packet purely lossless (no mixed v1/v2 or lossy/lossless packet)
+        assert_eq!(
+            lhdcv5BT_encode(
+                gmix.as_ptr(),
+                f3.as_ptr().cast::<c_void>(),
+                f3.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 2);
+        assert_eq!(out_bytes, 1128);
+        let dec_900_fin = decode_packet(&out[..out_bytes as usize], 2, &params_ll16).unwrap();
+        assert!(dec_900_fin.iter().all(|f| f.all_lossless()));
+
+        // Subsequent 2 frames run purely 600k lossy (187 B/ch -> 376*2 = 752)
+        assert_eq!(
+            lhdcv5BT_encode(
+                gmix.as_ptr(),
+                f0.as_ptr().cast::<c_void>(),
+                f0.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 0);
+        assert_eq!(
+            lhdcv5BT_encode(
+                gmix.as_ptr(),
+                f1.as_ptr().cast::<c_void>(),
+                f1.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 2);
+        assert_eq!(out_bytes, 752);
+        let dec_600 = decode_packet(&out[..out_bytes as usize], 2, &params_ll16).unwrap();
+        assert!(dec_600.iter().all(|f| f.all_lossy()));
+    }
+
+    // 7. LLESS_RAW with MTU=1800 (between 2*877=1754 and 2*962=1924): must clamp fpp=1 so MTU-sized buffer never fails
+    let graw = HandleGuard::new();
+    let noise16 = white_noise(2, 240, 16, 0xBEEF_1800);
+    let mut out_1800 = [0u8; 1800];
+    let params_raw16 = StreamParams {
+        sr: 48000,
+        bps: 16,
+        interval: 50,
+        raw_mode: true,
+        lossless_enable: true,
+    };
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                graw.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_HIGH5,
+                1800,
+                LHDC_ENC_INTERVAL_20MS,
+                1,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_lossless_raw_enable(graw.as_ptr(), 1),
+            LHDC_FRET_SUCCESS
+        );
+        for f in 0..2 {
+            let pcm = pack_pcm(&noise16[f * 480..(f + 1) * 480], 16);
+            assert_eq!(
+                lhdcv5BT_encode(
+                    graw.as_ptr(),
+                    pcm.as_ptr().cast::<c_void>(),
+                    pcm.len() as u32,
+                    out_1800.as_mut_ptr(),
+                    out_1800.len() as u32,
+                    &mut out_bytes,
+                    &mut out_frames,
+                ),
+                LHDC_FRET_SUCCESS
+            );
+            assert_eq!(out_frames, 1);
+            assert_eq!(out_bytes, 962);
+            let dec = decode_packet(&out_1800[..out_bytes as usize], 1, &params_raw16).unwrap();
+            assert!(dec[0].all_raw());
+        }
+    }
+
+    // 8. Mid-packet (!input_cbuf.is_empty()) lhdcv5BT_set_bitrate_bps -> lhdcv5BT_set_lossless_raw_enable toggle (both 0->1 and 1->0)
+    let gpraw = HandleGuard::new();
+    let wn6 = white_noise(6, 240, 16, 0xCAFE_BEEF);
+    let params_v1 = StreamParams {
+        sr: 48000,
+        bps: 16,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: true,
+    };
+    let params_v2_raw = StreamParams {
+        sr: 48000,
+        bps: 16,
+        interval: 50,
+        raw_mode: true,
+        lossless_enable: true,
+    };
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(
+                gpraw.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_LOW,
+                2000,
+                10,
+                1,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gpraw.as_ptr(), 900_000),
+            LHDC_FRET_SUCCESS
+        );
+
+        let f0 = pack_pcm(&wn6[0..480], 16);
+        let f1 = pack_pcm(&wn6[480..960], 16);
+        let f2 = pack_pcm(&wn6[960..1440], 16);
+        let f3 = pack_pcm(&wn6[1440..1920], 16);
+        let f4 = pack_pcm(&wn6[1920..2400], 16);
+        let f5 = pack_pcm(&wn6[2400..2880], 16);
+
+        // Frame 0 queues in cbuf at 900k lossy (281 B/ch, raw=0)
+        assert_eq!(
+            lhdcv5BT_encode(
+                gpraw.as_ptr(),
+                f0.as_ptr().cast::<c_void>(),
+                f0.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 0);
+
+        // Mid-packet step up to 1400k + enable lossless_raw -> must defer until packet flushes
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gpraw.as_ptr(), 1_400_000),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_lossless_raw_enable(gpraw.as_ptr(), 1),
+            LHDC_FRET_SUCCESS
+        );
+
+        // Frame 1 finishes the queued 900k v1 lossy packet (2 * 564 = 1128 B, no raw mixed in)
+        assert_eq!(
+            lhdcv5BT_encode(
+                gpraw.as_ptr(),
+                f1.as_ptr().cast::<c_void>(),
+                f1.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 2);
+        assert_eq!(out_bytes, 1128);
+        let dec0 = decode_packet(&out[..out_bytes as usize], 2, &params_v1).unwrap();
+        assert!(dec0.iter().all(|f| f.all_lossy()));
+
+        // Next packet activates 1400k + raw=1 atomically: Frame 2 emits 962 B raw and queues in cbuf
+        assert_eq!(
+            lhdcv5BT_encode(
+                gpraw.as_ptr(),
+                f2.as_ptr().cast::<c_void>(),
+                f2.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 0);
+
+        // Mid-packet disable lossless_raw + step down to 1000k -> must defer across open 2-frame raw packet
+        assert_eq!(
+            lhdcv5BT_set_lossless_raw_enable(gpraw.as_ptr(), 0),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(
+            lhdcv5BT_set_bitrate_bps(gpraw.as_ptr(), 1_000_000),
+            LHDC_FRET_SUCCESS
+        );
+
+        // Frame 3 finishes the open 2-frame raw packet (2 * 962 = 1924 <= 2000)
+        assert_eq!(
+            lhdcv5BT_encode(
+                gpraw.as_ptr(),
+                f3.as_ptr().cast::<c_void>(),
+                f3.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 2);
+        assert_eq!(out_bytes, 1924);
+        let dec1 = decode_packet(&out[..out_bytes as usize], 2, &params_v2_raw).unwrap();
+        assert!(dec1.iter().all(|f| f.all_raw()));
+
+        // Frames 4 & 5 switch cleanly to 1000k raw=0 lossy (2 * 626 = 1252)
+        assert_eq!(
+            lhdcv5BT_encode(
+                gpraw.as_ptr(),
+                f4.as_ptr().cast::<c_void>(),
+                f4.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 0);
+        assert_eq!(
+            lhdcv5BT_encode(
+                gpraw.as_ptr(),
+                f5.as_ptr().cast::<c_void>(),
+                f5.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut out_bytes,
+                &mut out_frames,
+            ),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(out_frames, 2);
+        assert_eq!(out_bytes, 1252);
+        let dec2 = decode_packet(&out[..out_bytes as usize], 2, &params_v1).unwrap();
+        assert!(dec2.iter().all(|f| f.all_lossy()));
     }
 }

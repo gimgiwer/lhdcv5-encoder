@@ -188,6 +188,8 @@ int32_t lhdcv5BT_get_bitrate(HANDLE_LHDC_BT handle, uint32_t *bitrate);
 
 int32_t lhdcv5BT_set_bitrate(HANDLE_LHDC_BT handle, uint32_t bitrate_inx);
 
+int32_t lhdcv5BT_set_bitrate_bps(HANDLE_LHDC_BT handle, uint32_t bitrate_bps);
+
 int32_t lhdcv5BT_set_max_bitrate(HANDLE_LHDC_BT handle, uint32_t max_bitrate_inx);
 
 int32_t lhdcv5BT_set_min_bitrate(HANDLE_LHDC_BT handle, uint32_t min_bitrate_inx);

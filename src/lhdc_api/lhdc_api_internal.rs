@@ -243,6 +243,7 @@ pub struct Parameters {
     pub bits_per_sample: u32,
     pub bits_per_sample_ui: u32,
     pub last_bitrate: u32,
+    pub target_bitrate_bps: u32,
     pub quality_status: u32,
     pub actual_bitrate: u32,
     pub max_bitrate_inx: u32,
@@ -257,6 +258,8 @@ pub struct Parameters {
     pub encoded_frame_size: u32,
     pub max_frame_per_interval: u32,
     pub update_frame_info: bool,
+    pub pending_lossless_on: Option<bool>,
+    pub pending_lossless_raw: Option<bool>,
     pub lhdc_enc: Context,
     pub input_cbuf: CircularBuffer,
     pub enc_in_buf: Box<[i32]>,
@@ -284,6 +287,7 @@ impl Parameters {
             bits_per_sample: LHDC_ENC_IN_SMPL_FMT_S24,
             quality_status: LHDC_ENC_IN_QUALITY_LOW,
             last_bitrate,
+            target_bitrate_bps: last_bitrate * 1000,
             actual_bitrate: last_bitrate * 1000,
             max_bitrate_inx: LHDC_ENC_IN_QUALITY_MAX_BITRATE,
             min_bitrate_inx: LHDC_ENC_IN_QUALITY_LOW0,
@@ -303,6 +307,8 @@ impl Parameters {
             samples_per_frame: 0,
             target_mtu_size: 0,
             update_frame_info: false,
+            pending_lossless_on: None,
+            pending_lossless_raw: None,
             max_frame_per_interval: 0,
             abr: AbrVbrState::new(),
         })
@@ -398,8 +404,23 @@ fn lhdcv5_encoder_cal_frame_size_and_frames_in_packet(handle: &mut Parameters) -
     };
     handle.frame_per_packet = frames_per_tick.wrapping_div(packet_per_tick).max(1);
     let max_mtu_limit: u32 = handle.host_mtu_size;
+    let effective_frame_bytes = if handle.lhdc_enc.lossless_on && handle.lhdc_enc.lossless_raw {
+        let raw_ch = handle
+            .lhdc_enc
+            .lossless_enc
+            .as_ref()
+            .map_or(0, |e| e.raw_channel_bytes());
+        let raw_frame = if raw_ch > 0 { 2 + 2 * raw_ch as u32 } else { 0 };
+        if raw_frame > 0 && raw_frame <= max_mtu_limit {
+            max_output_bytes_per_frame.max(raw_frame as f32)
+        } else {
+            max_output_bytes_per_frame
+        }
+    } else {
+        max_output_bytes_per_frame
+    };
     while handle.frame_per_packet > 1
-        && max_output_bytes_per_frame * handle.frame_per_packet as f32 > max_mtu_limit as f32
+        && effective_frame_bytes * handle.frame_per_packet as f32 > max_mtu_limit as f32
     {
         handle.frame_per_packet -= 1;
     }
@@ -568,12 +589,15 @@ impl Parameters {
         self.lhdc_enc.lossless_on = lless_on;
         self.lhdc_enc.lossless_raw = false;
         self.lhdc_enc.host_mtu = mtu;
+        self.target_bitrate_bps = self.last_bitrate.wrapping_mul(1000);
+        self.pending_lossless_on = None;
+        self.pending_lossless_raw = None;
         lhdc_enc_init(
             ch_num as i32,
             self.bits_per_sample as i32,
             sampling_freq as i32,
             frame_duration as i32,
-            self.last_bitrate.wrapping_mul(1000) as libc::c_int,
+            self.target_bitrate_bps as libc::c_int,
             &mut self.lhdc_enc,
         )?;
         lhdc_enc_get_samples_per_frame(&mut samples_per_frame, &mut self.lhdc_enc);
@@ -644,6 +668,24 @@ impl Parameters {
         let allow = on && self.lhdc_enc.lossless_enable;
         self.abr.is_lless_on = if allow { 1 } else { 0 };
         self.lhdc_enc.lossless_on = allow;
+        self.pending_lossless_on = None;
+    }
+
+    pub fn apply_or_defer_lossless_on(&mut self, on: bool) {
+        let allow = on && self.lhdc_enc.lossless_enable;
+        if !self.lhdc_enc.lossless_enable || self.input_cbuf.is_empty() {
+            let prev = self.lhdc_enc.lossless_on;
+            self.set_lossless_on(allow);
+            if prev != allow
+                && self.lhdc_enc.lossless_raw
+                && self.samples_per_frame > 0
+                && !self.update_frame_info
+            {
+                let _ = lhdcv5_encoder_cal_frame_size_and_frames_in_packet(self);
+            }
+        } else {
+            self.pending_lossless_on = Some(allow);
+        }
     }
 
     pub fn set_lossless_enable(&mut self, enabled: bool) -> Result<()> {
@@ -662,23 +704,39 @@ impl Parameters {
             self.set_lossless_on(false);
             self.abr.is_lless_raw = 0;
             self.lhdc_enc.lossless_raw = false;
+            self.pending_lossless_raw = None;
         } else if self.quality_status != LHDC_ENC_IN_QUALITY_AUTO
             && cur_inx >= LHDC_ENC_IN_QUALITY_HIGH
         {
-            self.set_lossless_on(true);
+            self.apply_or_defer_lossless_on(true);
         }
 
         let new_bitrate = self.bitrate_table[cur_inx as usize];
-        if new_bitrate != self.last_bitrate {
+        let new_bps = new_bitrate.wrapping_mul(1000);
+        if new_bitrate != self.last_bitrate || new_bps != self.target_bitrate_bps {
             self.last_bitrate = new_bitrate;
+            self.target_bitrate_bps = new_bps;
             self.update_frame_info = true;
         }
         Ok(())
     }
 
     pub fn set_lossless_raw_enable(&mut self, enabled: bool) {
-        self.abr.is_lless_raw = if enabled { 1 } else { 0 };
-        self.lhdc_enc.lossless_raw = enabled;
+        if !self.lhdc_enc.lossless_enable || self.input_cbuf.is_empty() {
+            let prev = self.lhdc_enc.lossless_raw;
+            self.abr.is_lless_raw = if enabled { 1 } else { 0 };
+            self.lhdc_enc.lossless_raw = enabled;
+            self.pending_lossless_raw = None;
+            if prev != enabled
+                && self.lhdc_enc.lossless_on
+                && self.samples_per_frame > 0
+                && !self.update_frame_info
+            {
+                let _ = lhdcv5_encoder_cal_frame_size_and_frames_in_packet(self);
+            }
+        } else {
+            self.pending_lossless_raw = Some(enabled);
+        }
     }
 
     pub fn set_current_mtu(&mut self, mtu: u32) -> Result<()> {
@@ -723,9 +781,11 @@ pub fn lhdcv5_encoder_set_target_bitrate_inx(
         error!("Input parameter is invalid ({bitrate_inx})!");
         return Err(Error::InvalidInputParam);
     }
-    let last_bitrate_inx = lhdcv5_encoder_get_bitrate_inx(lhdc.last_bitrate, lhdc.bitrate_table)?;
-    if bitrate_inx != last_bitrate_inx {
-        lhdc.last_bitrate = lhdcv5_encoder_get_bitrate(bitrate_inx, lhdc.bitrate_table)?;
+    let target_bitrate = lhdcv5_encoder_get_bitrate(bitrate_inx, lhdc.bitrate_table)?;
+    let target_bps = target_bitrate.wrapping_mul(1000);
+    if target_bitrate != lhdc.last_bitrate || target_bps != lhdc.target_bitrate_bps {
+        lhdc.last_bitrate = target_bitrate;
+        lhdc.target_bitrate_bps = target_bps;
         lhdc.update_frame_info = true;
     }
     info!(
@@ -733,6 +793,29 @@ pub fn lhdcv5_encoder_set_target_bitrate_inx(
         bitrate_inx, lhdc.last_bitrate
     );
     Ok(())
+}
+
+pub fn lhdcv5_encoder_set_bitrate_bps(lhdc: &mut Parameters, bitrate_bps: u32) -> Result<u32> {
+    if bitrate_bps == 0 {
+        return Err(Error::InvalidInputParam);
+    }
+    let min_bps = lhdc.bitrate_table[lhdc.min_bitrate_inx as usize].saturating_mul(1000);
+    let max_bps = lhdc.bitrate_table[lhdc.max_bitrate_inx as usize].saturating_mul(1000);
+    let clamped_bps = bitrate_bps.clamp(min_bps, max_bps);
+    let clamped_kbps = clamped_bps.saturating_add(500) / 1000;
+
+    if clamped_bps != lhdc.target_bitrate_bps || clamped_kbps != lhdc.last_bitrate {
+        lhdc.target_bitrate_bps = clamped_bps;
+        lhdc.last_bitrate = clamped_kbps;
+        lhdc.update_frame_info = true;
+    }
+
+    let lless_min_bps = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_HIGH as usize].saturating_mul(1000);
+    let want_lless = lhdc.abr.is_lless_enabled == 1
+        && lhdc.lhdc_enc.lossless_enable
+        && clamped_bps >= lless_min_bps;
+    lhdc.apply_or_defer_lossless_on(want_lless);
+    Ok(clamped_bps)
 }
 
 pub fn lhdcv5_encoder_set_max_bitrate_inx(
@@ -752,14 +835,19 @@ pub fn lhdcv5_encoder_set_max_bitrate_inx(
             lhdc.quality_status = lhdc.max_bitrate_inx;
         }
         let upd_max_bitrate = lhdcv5_encoder_get_bitrate(lhdc.max_bitrate_inx, lhdc.bitrate_table)?;
+        let upd_max_bps = upd_max_bitrate.saturating_mul(1000);
         info!(
             "set_max_bitrate: current bitrate ({}) vs. upd_max_bitrate ({})",
             lhdc.last_bitrate, upd_max_bitrate,
         );
-        if lhdc.last_bitrate > upd_max_bitrate {
+        if lhdc.target_bitrate_bps > upd_max_bps || lhdc.last_bitrate > upd_max_bitrate {
             // savitech: for downgrade target bitrate limited by max bitrate
             let max_bitrate_inx = lhdc.max_bitrate_inx;
             lhdcv5_encoder_set_target_bitrate_inx(lhdc, max_bitrate_inx)?;
+            let want_lless = lhdc.lhdc_enc.lossless_enable
+                && (lhdc.quality_status != LHDC_ENC_IN_QUALITY_AUTO || lhdc.abr.is_lless_on == 1)
+                && max_bitrate_inx >= LHDC_ENC_IN_QUALITY_HIGH;
+            lhdc.apply_or_defer_lossless_on(want_lless);
         }
     }
     Ok(())
@@ -781,13 +869,18 @@ pub fn lhdcv5_encoder_set_min_bitrate_inx(
             lhdc.quality_status = lhdc.min_bitrate_inx;
         }
         let upd_min_bitrate = lhdcv5_encoder_get_bitrate(lhdc.min_bitrate_inx, lhdc.bitrate_table)?;
+        let upd_min_bps = upd_min_bitrate.saturating_mul(1000);
         info!(
             "set_min_bitrate: current bitrate ({}) vs. upd_min_bitrate ({})",
             lhdc.last_bitrate, upd_min_bitrate,
         );
-        if lhdc.last_bitrate < upd_min_bitrate {
+        if lhdc.target_bitrate_bps < upd_min_bps || lhdc.last_bitrate < upd_min_bitrate {
             let min_bitrate_inx = lhdc.min_bitrate_inx;
             lhdcv5_encoder_set_target_bitrate_inx(lhdc, min_bitrate_inx)?;
+            let want_lless = lhdc.lhdc_enc.lossless_enable
+                && (lhdc.quality_status != LHDC_ENC_IN_QUALITY_AUTO || lhdc.abr.is_lless_on == 1)
+                && min_bitrate_inx >= LHDC_ENC_IN_QUALITY_HIGH;
+            lhdc.apply_or_defer_lossless_on(want_lless);
         }
     }
     Ok(())
@@ -885,20 +978,21 @@ pub fn lhdcv5_encoder_encode(
         error!("Invalid frame duration ({})!", lhdc.frame_duration);
         return Err(Error::CodecNotReady);
     }
-    let mut cbuf = &mut lhdc.input_cbuf;
-    if lhdc.update_frame_info {
-        lhdc.update_frame_info = false;
-        let mut predict_to_update_new_bitrate = 0;
-        if cbuf.is_empty() {
-            predict_to_update_new_bitrate = 1;
-            debug!("LossyOnly - predict: empty buffer!");
+    if lhdc.input_cbuf.is_empty() {
+        let mut recalc_fpp = false;
+        if let Some(ll_raw) = lhdc.pending_lossless_raw.take() {
+            lhdc.abr.is_lless_raw = if ll_raw { 1 } else { 0 };
+            lhdc.lhdc_enc.lossless_raw = ll_raw;
+            recalc_fpp = true;
         }
-        lhdc.update_frame_info = predict_to_update_new_bitrate != 1;
-        if predict_to_update_new_bitrate == 1 {
-            lhdc_enc_set_bitrate(
-                (lhdc.last_bitrate).wrapping_mul(1000) as libc::c_int,
-                &mut lhdc.lhdc_enc,
-            )?;
+        if let Some(ll_on) = lhdc.pending_lossless_on.take() {
+            lhdc.set_lossless_on(ll_on);
+            recalc_fpp = true;
+        }
+        if lhdc.update_frame_info {
+            lhdc.update_frame_info = false;
+            debug!("LossyOnly - predict: empty buffer!");
+            lhdc_enc_set_bitrate(lhdc.target_bitrate_bps as libc::c_int, &mut lhdc.lhdc_enc)?;
             lhdc_enc_get_encoded_frame_size(&mut encoded_frame_size, &mut lhdc.lhdc_enc);
             lhdc.encoded_frame_size = encoded_frame_size as u32;
             lhdc.actual_bitrate = (lhdc.encoded_frame_size)
@@ -908,14 +1002,20 @@ pub fn lhdcv5_encoder_encode(
             if lhdc.sample_rate == LHDC_ENC_IN_SR_44100HZ {
                 lhdc.actual_bitrate = (lhdc.actual_bitrate as f32 * 0.91875f64 as f32) as u32;
             }
-            lhdcv5_encoder_cal_frame_size_and_frames_in_packet(&mut *lhdc);
-            cbuf = &mut lhdc.input_cbuf;
+            recalc_fpp = true;
             debug!(
-                "Update bitrate:({}) frame size:({}) mtu:({})",
-                lhdc.last_bitrate, encoded_frame_size, lhdc.host_mtu_size,
+                "Update bitrate:({} bps / {} kbps) frame size:({}) mtu:({})",
+                lhdc.target_bitrate_bps, lhdc.last_bitrate, encoded_frame_size, lhdc.host_mtu_size,
             );
         }
+        if recalc_fpp
+            && lhdcv5_encoder_cal_frame_size_and_frames_in_packet(&mut *lhdc)
+                != LHDC_ENC_IN_FRET_SUCCESS
+        {
+            return Err(Error::CodecNotReady);
+        }
     }
+    let cbuf = &mut lhdc.input_cbuf;
     let frame_per_packet = lhdc.max_frame_per_packet;
     if frame_per_packet == 0 || frame_per_packet > lhdc.max_frame_per_interval {
         error!("Invalid number of frames per packet ({frame_per_packet})!");

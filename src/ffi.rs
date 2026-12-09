@@ -591,6 +591,21 @@ pub unsafe extern "C" fn lhdcv5BT_set_bitrate(
 ///
 /// `handle` must be a valid handle returned by `lhdcv5BT_get_handle`.
 #[no_mangle]
+pub unsafe extern "C" fn lhdcv5BT_set_bitrate_bps(
+    handle: HANDLE_LHDC_BT,
+    bitrate_bps: u32,
+) -> STATUS_LHDC_BT {
+    let cb = match unsafe { ctx_mut(handle) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    to_lhdc_fret(cb.set_bitrate_bps(bitrate_bps))
+}
+
+/// # Safety
+///
+/// `handle` must be a valid handle returned by `lhdcv5BT_get_handle`.
+#[no_mangle]
 pub unsafe extern "C" fn lhdcv5BT_set_max_bitrate(
     handle: HANDLE_LHDC_BT,
     max_bitrate_inx: u32,

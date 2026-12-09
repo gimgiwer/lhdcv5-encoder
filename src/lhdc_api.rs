@@ -212,7 +212,7 @@ impl Context {
                 lhdcv5_encoder_set_target_bitrate_inx(&mut self.enc, upd_bitrate_inx)?;
                 if bitrate_inx != LHDC_QUALITY_AUTO && self.enc.lhdc_enc.lossless_enable {
                     self.enc
-                        .set_lossless_on(upd_bitrate_inx >= LHDC_QUALITY_HIGH);
+                        .apply_or_defer_lossless_on(upd_bitrate_inx >= LHDC_QUALITY_HIGH);
                 }
             }
             _ => {
@@ -226,6 +226,19 @@ impl Context {
         );
 
         Ok(upd_bitrate_inx)
+    }
+
+    pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) -> Result<u32> {
+        if bitrate_bps == 0 {
+            return Err(Error::InvalidInputParam);
+        }
+        match self.enc_type {
+            1 => Ok(lhdcv5_encoder_set_bitrate_bps(&mut self.enc, bitrate_bps)?),
+            _ => {
+                error!("Invalid encode type ({})!", self.enc_type);
+                Err(Error::InvalidCodec)
+            }
+        }
     }
 
     pub fn reset_abr(&mut self) -> Result<()> {
