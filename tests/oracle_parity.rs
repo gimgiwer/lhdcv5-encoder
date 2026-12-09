@@ -1,0 +1,363 @@
+mod common;
+
+use common::ref_decoder::{decode_packet, parse_header, StreamParams};
+use common::signals::frame_ch;
+use common::vectors::{load_vectors, pack_pcm, vectors_dir};
+use lhdcv5::lhdc_api::{Context, LHDC_FRAME_5MS, LHDC_VERSION_1};
+use lhdcv5::lhdc_enc::lhdc_enc_header::{enc_process_header, Header, VERSION_INDEX};
+use lhdcv5::lhdc_enc::lossless::{CompressionEffort, LosslessConfig, LosslessEncoder};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn split_frame_sizes(enc_bytes: &[u8], params: &StreamParams) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    let mut off = 0usize;
+    while off < enc_bytes.len() {
+        let (hdr, ch_len, _) = parse_header(&enc_bytes[off..], params).expect("valid frame header");
+        let fsz = hdr + 2 * ch_len;
+        assert!(
+            off + fsz <= enc_bytes.len(),
+            "truncated frame in encoded buffer"
+        );
+        sizes.push(fsz);
+        off += fsz;
+    }
+    sizes
+}
+
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[test]
+fn rust_encoder_parity_verified_by_python_spec_decoder() {
+    let vectors = load_vectors();
+    assert_eq!(vectors.len(), 36);
+
+    let tmp = TempDir::new("lhdcv5_oracle_parity");
+    let src_vectors_dir = vectors_dir();
+
+    // Copy PCM inputs into temp dir so verify_spec_decode.py resolves pcm_file cleanly.
+    for bits in [16u32, 24u32] {
+        let src_pcm_dir = src_vectors_dir.join(format!("pcm_48k_{bits}b"));
+        let dst_pcm_dir = tmp.0.join(format!("pcm_48k_{bits}b"));
+        std::fs::create_dir_all(&dst_pcm_dir).unwrap();
+        for entry in std::fs::read_dir(&src_pcm_dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("pcm") {
+                std::fs::copy(&path, dst_pcm_dir.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+
+    let mut manifest_entries = Vec::with_capacity(vectors.len());
+    let mut rust_ll_frames = 0usize;
+    let mut oracle_ll_frames = 0usize;
+
+    for v in &vectors {
+        let num_frames = v.frame_sizes.len();
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(
+            v.sr,
+            v.bits,
+            v.bitrate_inx,
+            LHDC_FRAME_5MS,
+            v.mtu,
+            20,
+            v.lossless_init,
+        )
+        .unwrap();
+        if v.lossless_raw {
+            ctx.set_lossless_raw_enable(true).unwrap();
+        }
+
+        let params = StreamParams {
+            sr: v.sr,
+            bps: v.bits,
+            interval: v.interval,
+            raw_mode: v.lossless_raw,
+            lossless_enable: v.lossless_status,
+        };
+
+        let mut encoded_all = Vec::new();
+        let mut calls_json = Vec::new();
+        let mut pkt_buf = vec![0u8; 8192];
+
+        for fidx in 0..num_frames {
+            let slice = &v.pcm[fidx * v.n * 2..(fidx + 1) * v.n * 2];
+            let pcm_bytes = pack_pcm(slice, v.bits);
+            let mut written = 0u32;
+            let mut out_frames = 0u32;
+            ctx.enc_process(&pcm_bytes, &mut pkt_buf, &mut written, &mut out_frames)
+                .unwrap_or_else(|e| panic!("{} f{fidx}: enc_process failed: {e}", v.name()));
+            assert!(
+                written <= v.mtu,
+                "{} f{fidx}: packet size {written} exceeds MTU {}",
+                v.name(),
+                v.mtu
+            );
+
+            let off = encoded_all.len();
+            encoded_all.extend_from_slice(&pkt_buf[..written as usize]);
+            calls_json.push(format!(
+                "{{\"call_idx\": {fidx}, \"offset\": {off}, \"written\": {written}, \"out_frames\": {out_frames}}}"
+            ));
+
+            if out_frames > 0 {
+                let decoded =
+                    decode_packet(&pkt_buf[..written as usize], out_frames as usize, &params)
+                        .unwrap_or_else(|e| {
+                            panic!("{} f{fidx}: ref_decoder failed: {e}", v.name())
+                        });
+                for df in decoded {
+                    if df.all_lossless() {
+                        rust_ll_frames += 1;
+                    }
+                }
+            }
+        }
+
+        // Count oracle lossless frames from reference bitstream for comparison.
+        for fidx in 0..num_frames {
+            let dec_ora = decode_packet(v.frame_bytes(fidx), 1, &params).unwrap();
+            if dec_ora[0].all_lossless() {
+                oracle_ll_frames += 1;
+            }
+        }
+
+        let frame_sizes = split_frame_sizes(&encoded_all, &params);
+        assert_eq!(
+            frame_sizes.len(),
+            num_frames,
+            "{}: frame count mismatch",
+            v.name()
+        );
+
+        let mode_dir = tmp.0.join(&v.mode);
+        std::fs::create_dir_all(&mode_dir).unwrap();
+        let rel_bin = format!("{}/{}.bin", v.mode, v.signal);
+        let rel_meta = format!("{}/{}.meta.json", v.mode, v.signal);
+        let rel_pcm = format!("pcm_48k_{}b/{}.pcm", v.bits, v.signal);
+
+        std::fs::write(tmp.0.join(&rel_bin), &encoded_all).unwrap();
+        let meta_body = format!(
+            "{{\n  \"mode\": \"{}\",\n  \"signal\": \"{}\",\n  \"sr\": {},\n  \"bits\": {},\n  \"bitrate_inx\": {},\n  \"mtu\": {},\n  \"lossless_init\": {},\n  \"lossless_status\": {},\n  \"lossless_raw\": {},\n  \"total_written\": {},\n  \"calls\": [{}]\n}}\n",
+            json_escape(&v.mode),
+            json_escape(&v.signal),
+            v.sr,
+            v.bits,
+            v.bitrate_inx,
+            v.mtu,
+            u8::from(v.lossless_init),
+            u8::from(v.lossless_status),
+            u8::from(v.lossless_raw),
+            encoded_all.len(),
+            calls_json.join(", ")
+        );
+        std::fs::write(tmp.0.join(&rel_meta), meta_body).unwrap();
+
+        let frame_sizes_json = frame_sizes
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        manifest_entries.push(format!(
+            concat!(
+                "    {{\n",
+                "      \"mode\": \"{}\",\n",
+                "      \"signal\": \"{}\",\n",
+                "      \"pcm_file\": \"{}\",\n",
+                "      \"encoded_file\": \"{}\",\n",
+                "      \"meta_file\": \"{}\",\n",
+                "      \"sr\": {},\n",
+                "      \"bits\": {},\n",
+                "      \"lossless_status\": {},\n",
+                "      \"lossless_raw\": {},\n",
+                "      \"frame_sizes\": [{}]\n",
+                "    }}"
+            ),
+            json_escape(&v.mode),
+            json_escape(&v.signal),
+            json_escape(&rel_pcm),
+            json_escape(&rel_bin),
+            json_escape(&rel_meta),
+            v.sr,
+            v.bits,
+            u8::from(v.lossless_status),
+            u8::from(v.lossless_raw),
+            frame_sizes_json
+        ));
+    }
+
+    let manifest = format!(
+        "{{\n  \"frame_duration_0p1ms\": 50,\n  \"samples_per_frame_per_ch\": 240,\n  \"vectors\": [\n{}\n  ]\n}}\n",
+        manifest_entries.join(",\n")
+    );
+    std::fs::write(tmp.0.join("manifest.json"), manifest).unwrap();
+
+    assert!(
+        rust_ll_frames >= oracle_ll_frames,
+        "Rust encoder produced fewer lossless frames ({rust_ll_frames}) than oracle ({oracle_ll_frames})"
+    );
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tools")
+        .join("verify_spec_decode.py");
+    let out = Command::new("python3")
+        .arg(&script)
+        .arg("--vectors")
+        .arg(&tmp.0)
+        .output()
+        .expect("run verify_spec_decode.py");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "verify_spec_decode.py failed (rc={:?})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        out.status.code()
+    );
+    assert!(
+        stdout.contains("SUMMARY: vectors=36 total_frames=288") && stdout.contains("failures=0"),
+        "unexpected summary in verify_spec_decode.py output:\n{stdout}"
+    );
+    for line in stdout.lines().filter(|l| l.contains("sr=")) {
+        assert!(
+            line.contains("max_abs_err=0"),
+            "non-zero max_abs_err in line: {line}"
+        );
+    }
+}
+
+#[test]
+fn compression_effort_high_beats_or_ties_standard_and_matches_oracle_count() {
+    let vectors = load_vectors();
+    // Deduplicate the 6 signals per bit depth across lossless oracle modes.
+    let mut seen = BTreeSet::new();
+
+    let mut std_total_bytes = 0usize;
+    let mut high_total_bytes = 0usize;
+    let mut std_ll_frames = 0usize;
+    let mut high_ll_frames = 0usize;
+    let mut oracle_ll_frames = 0usize;
+
+    for v in &vectors {
+        if v.mode != "lless_48k_16b" && v.mode != "lless_48k_24b" {
+            continue;
+        }
+        let params = StreamParams {
+            sr: v.sr,
+            bps: v.bits,
+            interval: v.interval,
+            raw_mode: false,
+            lossless_enable: true,
+        };
+        for fidx in 0..v.frame_sizes.len() {
+            let dec = decode_packet(v.frame_bytes(fidx), 1, &params).unwrap();
+            if dec[0].all_lossless() {
+                oracle_ll_frames += 1;
+            }
+        }
+
+        if !seen.insert((v.bits, v.signal.clone())) {
+            continue;
+        }
+        // Oracle per-channel compressed budget: 437 B (16b @ 1400 kbps) / 656 B (24b @ 2100 kbps).
+        let ch_budget = if v.bits == 16 { 437usize } else { 656usize };
+        let n = v.n;
+        let num_frames = v.frame_sizes.len();
+
+        let mut enc_std = LosslessEncoder::new(LosslessConfig {
+            sample_rate: v.sr,
+            bits_per_sample: v.bits as u8,
+            interval: v.interval as u16,
+            effort: CompressionEffort::Standard,
+        })
+        .unwrap();
+        let mut enc_high = LosslessEncoder::new(LosslessConfig {
+            sample_rate: v.sr,
+            bits_per_sample: v.bits as u8,
+            interval: v.interval as u16,
+            effort: CompressionEffort::High,
+        })
+        .unwrap();
+
+        for fidx in 0..num_frames {
+            let ch0 = frame_ch(&v.pcm, n, fidx, 0);
+            let ch1 = frame_ch(&v.pcm, n, fidx, 1);
+
+            let mut std_b0 = vec![0u8; ch_budget];
+            let mut std_b1 = vec![0u8; ch_budget];
+            if let (Ok(u0), Ok(u1)) = (
+                enc_std.encode_channel(0, &ch0, &mut std_b0),
+                enc_std.encode_channel(1, &ch1, &mut std_b1),
+            ) {
+                std_total_bytes += u0 + u1;
+                std_ll_frames += 1;
+            }
+
+            let mut hi_b0 = vec![0u8; ch_budget];
+            let mut hi_b1 = vec![0u8; ch_budget];
+            if let (Ok(u0), Ok(u1)) = (
+                enc_high.encode_channel(0, &ch0, &mut hi_b0),
+                enc_high.encode_channel(1, &ch1, &mut hi_b1),
+            ) {
+                high_total_bytes += u0 + u1;
+                high_ll_frames += 1;
+
+                // Verify bit-exact decode of High effort output via independent ref_decoder.
+                let mut hdr = Header::default();
+                hdr.set_info(VERSION_INDEX, 1);
+                hdr.enc_frm_len_provided = ch_budget as i32;
+                let mut hdr_bytes = [0u8; 2];
+                let mut usable = 0i32;
+                enc_process_header(&mut hdr, 2, &mut usable, &mut hdr_bytes);
+
+                let mut frame = Vec::with_capacity(2 + 2 * ch_budget);
+                frame.extend_from_slice(&hdr_bytes);
+                frame.extend_from_slice(&hi_b0);
+                frame.extend_from_slice(&hi_b1);
+                let dec = decode_packet(&frame, 1, &params).unwrap();
+                assert!(dec[0].all_lossless());
+                assert_eq!(dec[0].channels[0].pcm.as_deref().unwrap(), ch0.as_slice());
+                assert_eq!(dec[0].channels[1].pcm.as_deref().unwrap(), ch1.as_slice());
+            }
+        }
+    }
+
+    assert_eq!(oracle_ll_frames, 80);
+    assert!(
+        high_ll_frames >= std_ll_frames,
+        "High effort compressed fewer frames ({high_ll_frames}) than Standard ({std_ll_frames})"
+    );
+    assert!(
+        high_ll_frames >= oracle_ll_frames,
+        "High effort compressed fewer frames ({high_ll_frames}) than oracle ({oracle_ll_frames})"
+    );
+    assert!(
+        high_total_bytes <= std_total_bytes,
+        "High effort emitted more bytes ({high_total_bytes}) than Standard ({std_total_bytes})"
+    );
+}

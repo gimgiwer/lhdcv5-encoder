@@ -1,0 +1,18 @@
+{
+  "sr": 48000, "bits": 24, "bitrate_inx": 12, "frame_dur": 50,
+  "mtu": 2089, "interval": 20, "is_lossless_init": 1,
+  "lossless_status_arg": 1, "lossless_status_ret": 0,
+  "lossless_raw_arg": 1, "lossless_raw_ret": 0,
+  "block_size": 240, "frame_pcm_bytes": 1440, "input_frames": 8,
+  "calls": [
+    {"call_idx": 0, "offset": 0, "written": 1442, "out_frames": 1, "target_bitrate": 2100000, "lless_enabled": 1, "lless_status": 1, "head_hex": "d00647c11c3a8aa57af4d78a8e99ab5a"},
+    {"call_idx": 1, "offset": 1442, "written": 1442, "out_frames": 1, "target_bitrate": 2100000, "lless_enabled": 1, "lless_status": 1, "head_hex": "d006f5d6f571845be6e0f167d93ae50d"},
+    {"call_idx": 2, "offset": 2884, "written": 1442, "out_frames": 1, "target_bitrate": 2100000, "lless_enabled": 1, "lless_status": 1, "head_hex": "d0068a4a19aa8862a084966bde964c54"},
+    {"call_idx": 3, "offset": 4326, "written": 1442, "out_frames": 1, "target_bitrate": 2100000, "lless_enabled": 1, "lless_status": 1, "head_hex": "d006c4b67f2809750303b4b9167d41b9"},
+    {"call_idx": 4, "offset": 5768, "written": 1442, "out_frames": 1, "target_bitrate": 2100000, "lless_enabled": 1, "lless_status": 1, "head_hex": "d006f6630621193491973360aa50c723"},
+    {"call_idx": 5, "offset": 7210, "written": 1442, "out_frames": 1, "target_bitrate": 2100000, "lless_enabled": 1, "lless_status": 1, "head_hex": "d006814cf030a42f47cc8596a90f2b76"},
+    {"call_idx": 6, "offset": 8652, "written": 1442, "out_frames": 1, "target_bitrate": 2100000, "lless_enabled": 1, "lless_status": 1, "head_hex": "d0068a3441791c36335617c1126adeed"},
+    {"call_idx": 7, "offset": 10094, "written": 1442, "out_frames": 1, "target_bitrate": 2100000, "lless_enabled": 1, "lless_status": 1, "head_hex": "d0060b07cd1e873ea6c4cb3f4ca6ed15"}
+  ],
+  "total_written": 11536
+}
