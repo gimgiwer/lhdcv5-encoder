@@ -23,6 +23,7 @@ pub mod lhdc_enc {
     pub mod lhdc_enc_header;
     pub mod lhdc_enc_workspace;
     pub mod lossless;
+    pub mod perceptual;
 }
 
 pub mod lhdc_api;

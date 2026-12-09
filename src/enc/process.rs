@@ -18,11 +18,12 @@ use crate::enc::context::Context;
 use crate::lhdc_enc::lhdc_enc_freq_process::*;
 use crate::lhdc_enc::lhdc_enc_header::{
     enc_modify_enc_frm_len_header_v2, enc_process_header, enc_process_header_v2, Header,
-    SegmentSettings,
 };
 use crate::lhdc_enc::lhdc_enc_workspace::*;
 use crate::lhdc_enc::lossless::{CompressionEffort, LosslessConfig, LosslessEncoder, MAX_CH_BYTES};
-use crate::math::{div, div_round, log_2};
+use crate::lhdc_enc::perceptual::{
+    cal_avg_eng, encode_lossy_channel_perceptual, PerceptualWorkspace,
+};
 use zerocopy::{FromBytes, IntoBytes};
 
 mod tables;
@@ -46,224 +47,21 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Computes a moving average for the input vector
-/// The averaging window extends one below and 2 above the index being calculated for.
-///
-/// Edge cases:
-/// * The leftmost output just uses a window size of 1 (e.g. just itself)
-/// * The second-to-last output uses a window size of 3 (left, itself, right).
-/// * The last output uses a window size of 1, pointed at the value one to the left.
-fn moving_average(input: &[i32], output: &mut [i32]) {
-    const WINDOW: usize = 4;
-    output[0] = input[0];
-    let mut total: i32 = input[0..WINDOW].iter().sum();
-    output[1] = div_round(total, 4);
-    let mut i = 2;
-    while i < (input.len() - 2) {
-        total += input[i + 2] - input[i - 2];
-        output[i] = div_round(total, 4);
-        i += 1;
-    }
-    total -= input[i - 2];
-    output[i] = div::<3>(total);
-    i += 1;
-    output[i] = input[i - 1];
-}
-
-static JUMP_TABLE: [i32; 64] = [
-    6, 13, 19, 26, 32, 38, 45, 51, 58, 64, 77, 90, 102, 115, 128, 141, 154, 166, 186, 205, 224,
-    243, 262, 282, 301, 326, 352, 378, 403, 429, 461, 493, 525, 557, 595, 634, 672, 717, 762, 813,
-    870, 934, 1005, 1082, 1165, 1254, 1350, 1453, 1562, 1677, 1798, 1926, 2061, 2202, 2349, 2502,
-    2662, 2829, 3002, 3187, 3386, 3603, 3840, 4096,
-];
-
-fn lhdc_enc_symbol_generation_step_1(
-    idx: &mut i32,
-    queue1: &[u32],
-    mut codeing_step_0: i32,
-    queue2: &mut [u8],
-) {
-    let mut data2_idx: usize = 0;
-    let size = queue1.len();
-    codeing_step_0 = if codeing_step_0 as usize > size {
-        size as i32
-    } else {
-        codeing_step_0
-    };
-    let idx_max = size - codeing_step_0 as usize;
-    for i in 0..size {
-        if queue1[i] > 1 && data2_idx <= idx_max {
-            data2_idx = i;
-            queue2[i] = (1 << 2) - 1 - 1;
-        } else {
-            queue2[i] = (queue1[i] & 1) as u8;
-        }
-    }
-    *idx = data2_idx as i32;
-}
-
-fn lhdc_enc_symbol_generation_step_2(
-    idx: i32,
-    queue1: &[u32],
-    queue2: &mut [u8],
-    lossy_symbol_size_top: i32,
-) -> i32 {
-    let mut tmp: u32 = 0;
-    let data2_idx: i32 = idx;
-    let mut size2: usize = queue1.len();
-    let mut current_block_44: u64;
-    for (i, elem) in queue1.iter().copied().enumerate() {
-        if i > data2_idx as usize {
-            tmp = elem >> 1;
-            current_block_44 = 7815301370352969686;
-        } else if elem <= 1 {
-            current_block_44 = 6239978542346980191;
-        } else {
-            tmp = elem - 2;
-            current_block_44 = 7815301370352969686;
-        }
-        if current_block_44 == 7815301370352969686 {
-            let mut stop = 0;
-            if tmp != 0 {
-                loop {
-                    if size2 as i32 >= lossy_symbol_size_top - 3 {
-                        return -1;
-                    }
-                    if tmp < (1 << 2) {
-                        break;
-                    }
-                    stop += 1;
-                    queue2[size2] = (1 << 2) - 1 - 1;
-                    size2 += 1;
-                    queue2[size2] = ((tmp >> 1) & 1) as u8;
-                    size2 += 1;
-                    queue2[size2] = (tmp & 1) as u8;
-                    size2 += 1;
-                    tmp >>= 2;
-                }
-                tmp = if stop != 0 { tmp - 1 } else { tmp };
-                if (size2 + tmp as usize) >= lossy_symbol_size_top as usize {
-                    return -1;
-                }
-                if tmp != 0 {
-                    match tmp {
-                        1 => {
-                            queue2[size2] = 1;
-                            size2 += 1;
-                        }
-                        2 => {
-                            queue2[size2] = 1;
-                            size2 += 1;
-                            queue2[size2] = 1;
-                            size2 += 1;
-                        }
-                        _ => {
-                            queue2[size2] = 1;
-                            size2 += 1;
-                            queue2[size2] = 1;
-                            size2 += 1;
-                            queue2[size2] = 1;
-                            size2 += 1;
-                        }
-                    }
-                }
-            }
-            if size2 >= lossy_symbol_size_top as usize {
-                return -1;
-            }
-            if tmp <= 2 {
-                queue2[size2] = 0;
-                size2 += 1;
-            }
-        }
-    }
-    size2 as i32
-}
-fn init_bn(enc_text: &mut fdata_all_buffer_struct) -> i32 {
-    let mut init_bn = enc_text.fdata_enc_buffer.level.fdata_q_quant_bit_num[1];
-    init_bn = if enc_text.fdata_quant_rem_data_size == 0 {
-        0
-    } else if enc_text.fdata_quant_rem_data_size_top < init_bn {
-        enc_text.fdata_quant_rem_data_size_top as _
-    } else {
-        init_bn
-    };
-    init_bn
-}
-
-fn coef_calc(level: &mut fdata_buffer_struct, init_bn: i32, enc_pixel_size_byte: usize) {
-    let bits_num = &mut level.fdata_q_quant_bit_num;
-    let coef7 = <[i32]>::mut_from_bytes(level.fdata_q_quant_2_symbol.as_mut_bytes()).unwrap();
-    let coef3 = &mut level.fdata_q_quant_rem;
-    coef3[0] = init_bn;
-    coef7[0] = init_bn;
-    bits_num[0] = init_bn;
-    let mut diff3 = 0;
-    let mut diff7 = 0;
-    if enc_pixel_size_byte < 200 {
-        for i in 1..level.valid as usize {
-            coef3[i] = (coef3[i - 1] * 3 + bits_num[i] * 5) >> 3;
-            let diff_3_bits = coef3[i] - bits_num[i + 1];
-            diff3 += diff_3_bits ^ (diff_3_bits >> 31);
-            coef7[i] = (coef7[i - 1] * 7 + bits_num[i]) >> 3;
-            let diff_7_bits = coef7[i] - bits_num[i + 1];
-            diff7 += diff_7_bits ^ (diff_7_bits >> 31);
-        }
-        level.symbol_flag = (diff7 <= diff3) as libc::c_int;
-    } else {
-        for i in 1..level.valid as usize {
-            coef7[i] = (coef7[i - 1] * 7 + bits_num[i]) >> 3;
-        }
-        level.symbol_flag = 1;
-    }
-}
-fn lhdc_enc_symbol_generation(
-    queue1: &[u32],
-    codeing_step_0: i32,
-    queue2: &mut [u8],
-    lossy_symbol_size_top: i32,
-) -> i32 {
-    let mut data2_idx: i32 = 0;
-    let size = queue1.len();
-    lhdc_enc_symbol_generation_step_1(&mut data2_idx, queue1, codeing_step_0, queue2);
-    data2_idx = if data2_idx < size as i32 - codeing_step_0 {
-        size as i32
-    } else {
-        data2_idx
-    };
-    lhdc_enc_symbol_generation_step_2(data2_idx, queue1, queue2, lossy_symbol_size_top)
-}
-fn lhdc_enc_symbol_calc(enc_text: &mut fdata_all_buffer_struct) -> i32 {
-    let umem8 = enc_text
-        .fdata_enc_buffer
-        .level
-        .fdata_q_quant_bit_num
-        .as_bytes();
-    let size1 = enc_text.fdata_enc_buffer.level.valid;
-    let size2 = enc_text.fdata_enc_buffer.level.fdata_q_size;
-
-    let umem8 = &umem8[..size2 as usize];
-    let mut total = arith::esti(&umem8[..size1 as usize], &enc_text.init_fq_tbl_01);
-    total += arith::esti(&umem8[size1 as usize..], &enc_text.init_fq_tbl_02);
-    total = (enc_text.esti_diff_value * total) >> 16;
-    total
-}
 fn lhdc_enc_nbyte_out(
     enc_text: &mut fdata_all_buffer_struct,
     enc_arith_base: &mut arith::EncoderBase,
     bit_outputter: &mut BitOutputter,
 ) -> Result<()> {
-    // This is `lossy_data_not_change`
     let lossy_uc = enc_text
         .fdata_enc_buffer
         .level
         .fdata_q_quant_bit_num
         .as_bytes();
-    let umem8: &mut [u8] = &mut enc_text
+    let umem8: &mut [u8] = enc_text
         .fdata_enc_buffer
         .level
         .fdata_q_quant_2_symbol
-        .as_mut_bytes()[0..enc_text.pixel_num_top as usize * 4];
+        .as_mut_bytes();
     let mut enc_arith = arith::Encoder::new(enc_arith_base, umem8);
     enc_arith.program(
         &enc_text.init_fq_tbl_01,
@@ -288,355 +86,6 @@ fn lhdc_enc_nbyte_out(
     enc_text.fdata_enc_buffer.level.fdata_q_true_len = i << 3_i32;
     Ok(())
 }
-fn lhdc_enc_nbyte_esti(enc_text: &mut fdata_all_buffer_struct) -> i32 {
-    let bits_num = &mut enc_text.fdata_enc_buffer.level.fdata_q_quant_bit_num;
-    let real_data: &[u32] =
-        &<[u32]>::ref_from_bytes(enc_text.fdata_enc_buffer.level.fdata_q_quant.as_bytes()).unwrap()
-            [enc_text.pixel_num as usize - enc_text.fdata_enc_buffer.level.valid as usize..];
-    for i in 0..enc_text.fdata_enc_buffer.level.valid as usize {
-        bits_num[i + 1] = (log_2(real_data[i]) as i32) << 7_i32;
-    }
-    let ibn = init_bn(enc_text);
-    let level = &mut enc_text.fdata_enc_buffer.level;
-    coef_calc(level, ibn, enc_text.enc_pixel_size_byte as _);
-    let real_data: &[u32] = &<[u32]>::ref_from_bytes(level.fdata_q_quant.as_bytes()).unwrap()
-        [enc_text.pixel_num as usize - level.valid as usize..];
-
-    let mut total: u32 = 0;
-    if level.symbol_flag == 1 {
-        // coef7, doesn't alias rb, but does alias queue1
-        let coef = <[i32]>::mut_from_bytes(level.fdata_q_quant_2_symbol.as_mut_bytes()).unwrap();
-        let rb = &mut level.fdata_q_quant_rem;
-        for i in 0..level.valid as usize {
-            let reserved_bits =
-                (coef[i] + (1_i32 << 7 as libc::c_int >> 1 as libc::c_int)) >> 7_i32;
-            // TODO(b/454096420) is this cast an issue?
-            coef[i] = (real_data[i] >> reserved_bits) as _;
-            rb[i] = reserved_bits;
-            total = total.wrapping_add(reserved_bits as u32);
-        }
-    } else {
-        // coef3, it aliases rb, but doesn't alias queue1
-        let coef = &mut level.fdata_q_quant_rem;
-        for i in 0..level.valid as usize {
-            let queue_1 = &mut level.fdata_q_quant_2_symbol;
-            let reserved_bits =
-                (coef[i] + (1_i32 << 7 as libc::c_int >> 1 as libc::c_int)) >> 7_i32;
-            queue_1[i] = real_data[i] >> reserved_bits;
-            coef[i] = reserved_bits;
-            total = total.wrapping_add(reserved_bits as u32);
-        }
-    }
-    let real_queue_1 = &mut level.fdata_q_quant_2_symbol;
-    enc_text.fdata_enc_buffer.level.fdata_q_size = lhdc_enc_symbol_generation(
-        &real_queue_1[0..level.valid as usize],
-        enc_text.segment_setting.codeing_step_0,
-        // TODO(b/454096420) lossy_data_not_change
-        level.fdata_q_quant_bit_num.as_mut_bytes(),
-        enc_text.lossy_symbol_size_top,
-    );
-    if enc_text.fdata_enc_buffer.level.fdata_q_size < 0_i32 {
-        return enc_text.target_range + 1_i32;
-    }
-    enc_text.fdata_enc_buffer.level.fdata_q_esti_len = lhdc_enc_symbol_calc(enc_text);
-    total = total.wrapping_add(enc_text.fdata_enc_buffer.level.fdata_q_len as u32);
-    total = total.wrapping_add(enc_text.fdata_enc_buffer.level.fdata_q_esti_len as u32);
-    total as i32
-}
-fn index_calc(idx: i32, max_idx: i32, compare: i32, first_idx: i32) -> i32 {
-    let mut index: i32 = idx;
-    while index <= max_idx && JUMP_TABLE[index as usize] < compare {
-        index += 1;
-    }
-    index = if index > first_idx {
-        index - 1_i32
-    } else {
-        index
-    };
-    index
-}
-fn lhdc_enc_lossy_jump_adust_process(
-    in_0: &[i32],
-    out: &mut [i32],
-    size: i32,
-    bindata: &mut [u8],
-    first_idx: &mut i32,
-    max_idx: i32,
-) {
-    let mut compare = in_0[1];
-    compare = if compare < 0_i32 { -compare } else { compare };
-    let mut index = *first_idx;
-    index = index_calc(index, max_idx, compare, *first_idx);
-    *first_idx = index;
-    let mut est_control = 1_i32;
-    out[0] = in_0[0];
-    let mut estimate = out[0];
-    for i in 0..(size as usize - 1) {
-        compare = in_0[i + 1] - estimate;
-        bindata[i] = (if compare < 0_i32 {
-            1 as libc::c_int
-        } else {
-            0 as libc::c_int
-        }) as libc::c_uchar;
-        if i != 0 {
-            let tmp = bindata[i] as i32 - bindata[i - 1] as i32;
-            match tmp {
-                0 => {
-                    est_control += 1_i32;
-                    index += est_control;
-                    index = if index >= 64_i32 {
-                        64_i32 - 1 as libc::c_int
-                    } else {
-                        index
-                    };
-                }
-                _ => {
-                    index = (index * 3_i32 + 2 as libc::c_int) >> 2 as libc::c_int;
-                    index = if index < 0_i32 {
-                        0 as libc::c_int
-                    } else {
-                        index
-                    };
-                    est_control = 1_i32;
-                }
-            }
-        }
-        let sign_step = if bindata[i] != 0 {
-            -JUMP_TABLE[index as usize]
-        } else {
-            JUMP_TABLE[index as usize]
-        };
-        estimate += sign_step;
-        out[i + 1] = estimate;
-    }
-}
-pub fn lhdc_enc_freq_shift(
-    segment: &mut SegmentSettings,
-    cutoff: i32,
-    data: &mut [i32],
-    data_sft: &mut [i32],
-    jump: &mut [u8],
-    first_idx: &mut i32,
-    logarithm_by_2_tbl_0: &mut [u32],
-) -> i32 {
-    let mut se: [i32; 32] = [0; 32];
-    let mut dirty_bottom = 0_i32;
-    let se = &mut se[..segment.segment_num];
-    for (s, elem) in se.iter_mut().enumerate() {
-        *elem = 0_i32;
-        for datum in &data[segment.segment_offset[s]..segment.segment_offset[s + 1]] {
-            *elem = (*elem as libc::c_longlong + ((*datum as i64 * *datum as i64) >> 31)) as i32;
-        }
-        *elem = ((*elem as libc::c_longlong * segment.segment_scale[s] as libc::c_longlong)
-            >> segment.segment_scale_jump) as i32;
-        dirty_bottom += *elem;
-    }
-    data_sft[segment.segment_num - 2] = (((644245094_i32 as libc::c_longlong
-        * se[segment.segment_num - 1] as libc::c_longlong)
-        >> 31)
-        + ((858993459_i32 as libc::c_longlong * se[segment.segment_num - 2] as libc::c_longlong)
-            >> 31)
-        + ((429496729_i32 as libc::c_longlong * se[segment.segment_num - 3] as libc::c_longlong)
-            >> 31)
-        + ((214748364_i32 as libc::c_longlong * se[segment.segment_num - 4] as libc::c_longlong)
-            >> 31)) as libc::c_int;
-    data_sft[segment.segment_num - 1] = (((1503238553_i32 as libc::c_longlong
-        * se[segment.segment_num - 1] as libc::c_longlong)
-        >> 31)
-        + ((429496729_i32 as libc::c_longlong * se[segment.segment_num - 2] as libc::c_longlong)
-            >> 31)
-        + ((214748364_i32 as libc::c_longlong * se[segment.segment_num - 3] as libc::c_longlong)
-            >> 31)) as libc::c_int;
-    data_sft[0] = (((1503238553_i32 as libc::c_longlong * se[0] as libc::c_longlong) >> 31)
-        + ((429496729_i32 as libc::c_longlong * se[1] as libc::c_longlong) >> 31)
-        + ((214748364_i32 as libc::c_longlong * se[2] as libc::c_longlong) >> 31))
-        as libc::c_int;
-    data_sft[1] = (((644245094_i32 as libc::c_longlong * se[0] as libc::c_longlong) >> 31)
-        + ((858993459_i32 as libc::c_longlong * se[1] as libc::c_longlong) >> 31)
-        + ((429496729_i32 as libc::c_longlong * se[2] as libc::c_longlong) >> 31)
-        + ((214748364_i32 as libc::c_longlong * se[3] as libc::c_longlong) >> 31))
-        as libc::c_int;
-    for i in 2..(segment.segment_num - 2) {
-        data_sft[i] = (((214748364_i32 as libc::c_longlong
-            * (se[i - 2] as libc::c_longlong + se[i + 2] as libc::c_longlong))
-            >> 31)
-            + ((858993459_i32 as libc::c_longlong * se[i] as libc::c_longlong) >> 31)
-            + ((429496729_i32 as libc::c_longlong
-                * (se[i - 1] as libc::c_longlong + se[i + 1] as libc::c_longlong))
-                >> 31)) as libc::c_int;
-    }
-    dirty_bottom = ((dirty_bottom as libc::c_longlong
-        * segment.segment_num_inv as libc::c_longlong)
-        >> 31) as libc::c_int;
-    dirty_bottom =
-        ((dirty_bottom as libc::c_longlong * 214748_i32 as libc::c_longlong) >> 31) as libc::c_int;
-    dirty_bottom = if dirty_bottom < 1_i32 {
-        1 as libc::c_int
-    } else {
-        dirty_bottom
-    };
-
-    let mut val = dirty_bottom as u32;
-    let mut tmp;
-
-    if val < 64 {
-        tmp = logarithm_by_2_tbl_0[val as usize] as _;
-    } else {
-        tmp = log_2(val) as _;
-        val >>= tmp - 6;
-        tmp = (logarithm_by_2_tbl_0[val as usize]).wrapping_add(((tmp - 1) << 8) as u32) as i32;
-    }
-
-    let log_dirty_bottom =
-        (tmp + 31_i32 * ((1 as libc::c_int) << 8 as libc::c_int)) >> 1 as libc::c_int;
-    let mut avg = 0_i32;
-    for s in 0..segment.segment_num {
-        val = data_sft[s] as u32;
-
-        if val < 64 {
-            tmp = logarithm_by_2_tbl_0[val as usize] as i32;
-        } else {
-            tmp = log_2(val) as _;
-            val >>= tmp - 6_i32;
-            tmp = logarithm_by_2_tbl_0[val as usize]
-                .wrapping_add(((tmp - 1) << 8 as libc::c_int) as u32) as i32;
-        }
-
-        se[s] = if data_sft[s] < dirty_bottom {
-            log_dirty_bottom
-        } else {
-            (tmp + 31_i32 * ((1 as libc::c_int) << 8 as libc::c_int)) >> 1 as libc::c_int
-        };
-        avg += se[s];
-    }
-    avg = ((avg as libc::c_longlong * segment.segment_num_inv as libc::c_longlong) >> 31)
-        as libc::c_int;
-    data_sft[segment.segment_num - 2] = (((644245094_i32 as libc::c_longlong
-        * se[segment.segment_num - 1] as libc::c_longlong)
-        >> 31)
-        + ((858993459_i32 as libc::c_longlong * se[segment.segment_num - 2] as libc::c_longlong)
-            >> 31)
-        + ((429496729_i32 as libc::c_longlong * se[segment.segment_num - 3] as libc::c_longlong)
-            >> 31)
-        + ((214748364_i32 as libc::c_longlong * se[segment.segment_num - 4] as libc::c_longlong)
-            >> 31)) as libc::c_int;
-    data_sft[segment.segment_num - 1] = (((1503238553_i32 as libc::c_longlong
-        * se[segment.segment_num - 1] as libc::c_longlong)
-        >> 31)
-        + ((429496729_i32 as libc::c_longlong * se[segment.segment_num - 2] as libc::c_longlong)
-            >> 31)
-        + ((214748364_i32 as libc::c_longlong * se[segment.segment_num - 3] as libc::c_longlong)
-            >> 31)) as libc::c_int;
-    data_sft[0] = (((1503238553 as libc::c_int as libc::c_longlong * se[0] as libc::c_longlong)
-        >> 31)
-        + ((429496729_i32 as libc::c_longlong * se[1] as libc::c_longlong) >> 31)
-        + ((214748364_i32 as libc::c_longlong * se[2] as libc::c_longlong) >> 31))
-        as libc::c_int;
-    data_sft[1] = (((644245094 as libc::c_int as libc::c_longlong * se[0] as libc::c_longlong)
-        >> 31)
-        + ((858993459_i32 as libc::c_longlong * se[1] as libc::c_longlong) >> 31)
-        + ((429496729_i32 as libc::c_longlong * se[2] as libc::c_longlong) >> 31)
-        + ((214748364_i32 as libc::c_longlong * se[3] as libc::c_longlong) >> 31))
-        as libc::c_int;
-    for i in 2..(segment.segment_num - 2) {
-        data_sft[i] = (((214748364_i32 as libc::c_longlong
-            * (se[i - 2] as libc::c_longlong + se[i + 2] as libc::c_longlong))
-            >> 31)
-            + ((858993459_i32 as libc::c_longlong * se[i] as libc::c_longlong) >> 31)
-            + ((429496729_i32 as libc::c_longlong
-                * (se[i - 1] as libc::c_longlong + se[i + 1] as libc::c_longlong))
-                >> 31)) as libc::c_int;
-    }
-    if 4250_i32 > avg && (480 as libc::c_int) < cutoff {
-        jump[0..(segment.segment_num - 1)].fill(0);
-        *first_idx = 8_i32 + ((1 as libc::c_int) << 4 as libc::c_int) - 2 as libc::c_int + 1_i32;
-        return avg;
-    }
-    data_sft[0] = (((data_sft[0] as libc::c_longlong - avg as libc::c_longlong)
-        * segment.segment_scale_level as libc::c_longlong)
-        >> 31) as libc::c_int;
-    for s in 1..segment.segment_num {
-        data_sft[s] = (((data_sft[s] as libc::c_longlong - avg as libc::c_longlong)
-            * segment.segment_scale_level as libc::c_longlong)
-            >> 31) as libc::c_int;
-        data_sft[s] -= data_sft[0];
-    }
-    data_sft[0] = 0;
-    *first_idx = 8;
-    lhdc_enc_lossy_jump_adust_process(
-        data_sft,
-        se,
-        segment.segment_num as _,
-        jump,
-        &mut *first_idx,
-        8_i32 + ((1 as libc::c_int) << 4 as libc::c_int) - 2 as libc::c_int,
-    );
-    for i in 1..segment.segment_num {
-        se[0] += se[i];
-    }
-    se[0] = ((-se[0] as libc::c_longlong * segment.segment_num_inv as libc::c_longlong) >> 31)
-        as libc::c_int;
-    for i in 1..segment.segment_num {
-        se[i] += se[0];
-    }
-    moving_average(se, data_sft);
-    for sft in &mut data_sft[..segment.segment_num] {
-        *sft = if *sft < -10_i32 * ((1 as libc::c_int) << 8 as libc::c_int) {
-            -10_i32 * ((1 as libc::c_int) << 8 as libc::c_int)
-        } else if *sft > 4_i32 * ((1 as libc::c_int) << 8 as libc::c_int) {
-            4_i32 * ((1 as libc::c_int) << 8 as libc::c_int)
-        } else {
-            *sft
-        };
-        *sft = -*sft;
-    }
-    avg
-}
-
-pub fn lhdc_freq_shift_apply_encode(
-    segment: &mut SegmentSettings,
-    power_of_2_tbl: &mut [i32],
-    data_sft: &mut [i32],
-    data: &mut [i32],
-    size: i32,
-) {
-    let mut s: usize = 0;
-    let mut power2: f32;
-    let mut fixed_power2;
-    let mut index_top;
-    let mut index_bottom;
-    let mut swath = 0;
-    while s < segment.segment_num && swath < size {
-        power2 = if data_sft[s] >= 0_i32 {
-            power_of_2_tbl[(data_sft[s] >> (8_i32 - 4 as libc::c_int)) as usize] as f32
-                * 0.000_000_953_674_3_f32
-        } else {
-            power_of_2_tbl[(((1_i32 << 8 as libc::c_int) * 10 as libc::c_int
-                + 15_i32
-                + data_sft[s])
-                >> (8_i32 - 4 as libc::c_int)) as usize] as f32
-                * 0.000_000_000_931_322_6_f32
-        };
-        fixed_power2 = (power2 * ((1 as libc::c_longlong) << 26_i32) as f32) as i32;
-        index_top = if segment.segment_offset[s + 1] as i32 >= size {
-            size
-        } else {
-            segment.segment_offset[s + 1] as _
-        };
-        index_bottom = if segment.segment_offset[s] as i32 >= size {
-            size
-        } else {
-            segment.segment_offset[s] as _
-        };
-        let cf = &mut data[segment.segment_offset[s]..];
-        swath = index_top - index_bottom;
-        for cf_elem in cf.iter_mut().take(swath as _) {
-            *cf_elem = ((*cf_elem as libc::c_longlong * fixed_power2 as libc::c_longlong) >> 26_i32)
-                as libc::c_int;
-        }
-        s += 1;
-    }
-}
 static LOG_2_TABLE: [u32; 64] = [
     87720, 87720, 86696, 86256, 89768, 90080, 89328, 89492, 88744, 88600, 89056, 88944, 88304,
     88164, 88468, 88328, 83624, 83696, 83480, 83540, 83936, 83768, 83824, 83120, 83184, 83004,
@@ -645,16 +94,11 @@ static LOG_2_TABLE: [u32; 64] = [
     82020, 81984, 82348, 82312, 82324, 82428, 82392, 82208, 82184, 82192, 82296, 82240,
 ];
 fn enc_lossy_check_parameter(ms: i32, khz: i32, resolution: i32) -> i32 {
-    if resolution != 16_i32 && resolution != 24 as libc::c_int {
+    if (resolution != 16 && resolution != 24)
+        || ms != 50
+        || !matches!(khz, 44100 | 48000 | 96000 | 192000)
+    {
         return -1;
-    }
-    match ms {
-        25 | 75 | 100 => return -1,
-        _ => (),
-    }
-    match khz {
-        8000 | 16000 | 24000 | 32000 => return -1,
-        _ => (),
     }
     0
 }
@@ -667,6 +111,9 @@ pub fn lhdc_enc_lossy_start(
     ms: i32,
     enc_pixel_size_byte: i32,
 ) -> i32 {
+    if !(1..=2).contains(&ch_num) {
+        return -1;
+    }
     let fdata_all_buffer = ctx.ebuffer();
     if khz > fdata_all_buffer.khz_top || ms > fdata_all_buffer.ms_top {
         return -1_i32;
@@ -717,21 +164,6 @@ fn cale_offset_size(offset_size: &mut i32, frm_byte: libc::c_int) {
         *offset_size
     };
 }
-fn calc_target_range(
-    target_range: &mut i32,
-    target_range_bottom: &mut i32,
-    enc_pixel_size_byte: i32,
-    header_data_size: i32,
-    bottom: i32,
-) {
-    *target_range = enc_pixel_size_byte * 8_i32 - header_data_size;
-    *target_range_bottom = *target_range * bottom / 100_i32;
-    *target_range_bottom = if *target_range - *target_range_bottom < 24_i32 {
-        *target_range - 24_i32
-    } else {
-        *target_range_bottom
-    };
-}
 
 pub fn lhdc_enc_lossy_frame_length_program(
     enc_pixel_size_byte: i32,
@@ -763,13 +195,6 @@ pub fn lhdc_enc_lossy_frame_length_program(
         .level_table
         .init(enc_pixel_size_byte, fdata_all_buffer.resolution, khz, ms);
     let bit_rate = enc_pixel_size_byte * 8_i32 * 10000 as libc::c_int / fdata_all_buffer.ms;
-    let bottom = if fdata_all_buffer.ms < 100_i32 {
-        90_i32
-    } else if bit_rate > 119999_i32 {
-        96_i32
-    } else {
-        95_i32
-    };
     if !fdata_all_buffer.segment_setting.init(calc_segment_value(
         khz,
         ms,
@@ -831,261 +256,54 @@ pub fn lhdc_enc_lossy_frame_length_program(
         fdata_all_buffer.segment_setting.segment_num as _,
         fdata_all_buffer.fdata_quant_rem_data_size,
     );
-    calc_target_range(
-        &mut fdata_all_buffer.target_range,
-        &mut fdata_all_buffer.target_range_bottom,
-        enc_pixel_size_byte,
-        fdata_all_buffer.header_data_size,
-        bottom,
-    );
-    fdata_all_buffer.esti_diff_value = if fdata_all_buffer.resolution == 16_i32 {
-        if fdata_all_buffer.enc_pixel_size_byte <= 125_i32 {
-            69468_i32
-                - ((69468_i32 - 65864 as libc::c_int)
-                    * (fdata_all_buffer.enc_pixel_size_byte - 50_i32)
-                    + 32_i32)
-                    / (125_i32 - 50 as libc::c_int)
-        } else {
-            66192_i32
-        }
-    } else if fdata_all_buffer.enc_pixel_size_byte <= 120_i32 {
-        68812_i32
-            - ((68812_i32 - 65536 as libc::c_int) * (fdata_all_buffer.enc_pixel_size_byte - 50_i32)
-                + 35_i32)
-                / (120_i32 - 50 as libc::c_int)
-    } else {
-        65536_i32
-    };
+    fdata_all_buffer.target_range = enc_pixel_size_byte * 8_i32 - fdata_all_buffer.header_data_size;
     0_i32
 }
 
 pub fn lhdc_enc_lossy_frame_size_program(ctx: &mut Context) -> i32 {
     ctx.ebuffer().pixel_num
 }
-fn lhdc_enc_lossy_freq_process(fdata_all_buffer: &mut fdata_all_buffer_struct, channel: i32) {
-    let data_in = <[i32]>::mut_from_bytes(
+/// Computes MDCT bins into `ws.raw_mdct[channel]` and updates stock `lossy_fdata_ave`
+/// (`avg_eng`) without running ADM/shift, keeping lossless gating bit-identical.
+fn mdct_and_avg_eng(
+    fdata_all_buffer: &mut fdata_all_buffer_struct,
+    ws: &mut PerceptualWorkspace,
+    ch_pcm: &[i32],
+    channel: usize,
+) {
+    let pixel_num = fdata_all_buffer.pixel_num as usize;
+    let pixel_ov_num = fdata_all_buffer.pixel_ov_num as usize;
+    let freqency_ov_top = fdata_all_buffer.freqency_ov_top as usize;
+
+    let ori_input_pcm =
+        &mut fdata_all_buffer.frequency_mem.frequency_buffers.freq_data[pixel_ov_num..];
+    ori_input_pcm[..pixel_num].copy_from_slice(&ch_pcm[..pixel_num]);
+    fdata_all_buffer
+        .frequency_mem
+        .frequency_process_ch_num
+        .set_offset(freqency_ov_top * channel);
+
+    if let Ok(data_in) = <[i32]>::mut_from_bytes(
         fdata_all_buffer
             .frequency_mem
             .frequency_buffers
             .fft_coef_in
             .as_mut_bytes(),
-    )
-    .unwrap();
-    let lossy_fdata_buf = &mut fdata_all_buffer.fdata_enc_buffer.lossy_fdata_buf;
-    let pixel_num = fdata_all_buffer.pixel_num;
-    let mut pixel_num_top = 1_i32 << 30 as libc::c_int;
-    let mut pixel_num_bottom = -(1_i32 << 30 as libc::c_int);
-    let ecb_pcm = &mut (fdata_all_buffer.frequency_mem).frequency_buffers.freq_data
-        [fdata_all_buffer.pixel_ov_num as usize..];
-    data_in[..pixel_num as usize].copy_from_slice(&ecb_pcm[..pixel_num as usize]);
+    ) {
+        let ecb_pcm = &fdata_all_buffer.frequency_mem.frequency_buffers.freq_data[pixel_ov_num..];
+        data_in[..pixel_num].copy_from_slice(&ecb_pcm[..pixel_num]);
+    }
+    let raw_out = &mut ws.raw_mdct[channel][..pixel_num];
     lhdc_enc_lossy_frequency_operation(
         &mut fdata_all_buffer.frequency_mem,
-        channel,
-        lossy_fdata_buf,
+        channel as i32,
+        raw_out,
     );
-    fdata_all_buffer.fdata_enc_buffer.lossy_fdata_ave = lhdc_enc_freq_shift(
-        &mut fdata_all_buffer.segment_setting,
-        fdata_all_buffer.segment_cutoff,
-        lossy_fdata_buf,
-        &mut fdata_all_buffer.fdata_enc_buffer.freqency_segment,
-        &mut fdata_all_buffer.fdata_enc_buffer.lossy_jump_adus_parameter,
-        &mut fdata_all_buffer.fdata_enc_buffer.lossy_jump_adus_num,
-        &mut fdata_all_buffer.logarithm_by_2_tbl,
+    fdata_all_buffer.fdata_enc_buffer.lossy_fdata_ave = cal_avg_eng(
+        &fdata_all_buffer.segment_setting,
+        raw_out,
+        &fdata_all_buffer.logarithm_by_2_tbl,
     );
-    if fdata_all_buffer.fdata_enc_buffer.lossy_jump_adus_num
-        != 8_i32 + ((1 as libc::c_int) << 4 as libc::c_int) - 2 as libc::c_int + 1_i32
-    {
-        lhdc_freq_shift_apply_encode(
-            &mut fdata_all_buffer.segment_setting,
-            &mut fdata_all_buffer.power_of_2_tbl,
-            &mut fdata_all_buffer.fdata_enc_buffer.freqency_segment,
-            lossy_fdata_buf,
-            pixel_num,
-        );
-    }
-    fdata_all_buffer.fdata_enc_buffer.jump_level_top = 0_i32;
-    if fdata_all_buffer.resolution == 24_i32 {
-        let mut index = 0_i32;
-        while index < pixel_num {
-            let lossy_fdata = lossy_fdata_buf[index as usize];
-            pixel_num_top = if lossy_fdata > pixel_num_top {
-                lossy_fdata
-            } else {
-                pixel_num_top
-            };
-            pixel_num_bottom = if lossy_fdata < pixel_num_bottom {
-                lossy_fdata
-            } else {
-                pixel_num_bottom
-            };
-            index += 1;
-        }
-        pixel_num_bottom = -pixel_num_bottom;
-        pixel_num_top = if pixel_num_bottom > pixel_num_top {
-            pixel_num_bottom
-        } else {
-            pixel_num_top
-        };
-        if pixel_num_top > 0_i32 {
-            index = 0_i32;
-            loop {
-                let level = fdata_all_buffer.level_table.level(index);
-                if pixel_num_top as f32 * level <= (1_i32 << 30 as libc::c_int) as f32 {
-                    break;
-                }
-                index += 1;
-            }
-            fdata_all_buffer.fdata_enc_buffer.jump_level_top = index;
-        }
-    }
-}
-fn lhdc_enc_lossy_freq_level(fdata_all_buffer: &mut fdata_all_buffer_struct, level: f32) -> i32 {
-    let in_0 = &mut fdata_all_buffer.fdata_enc_buffer.lossy_fdata_buf;
-    let cutoff = fdata_all_buffer.segment_cutoff;
-    let out = &mut fdata_all_buffer.fdata_enc_buffer.level.fdata_q_quant;
-    let fdata_q_len = &mut fdata_all_buffer.fdata_enc_buffer.level.fdata_q_len;
-
-    let mut index: i32;
-    let level_ = (level * (1_i32 << 30 as libc::c_int) as f32) as libc::c_int;
-    let n_level_ = -level_;
-    let out05_multiply_2 = (2.0f32 * 0.5f32 / level) as libc::c_longlong;
-    let n_out05_multiply_2 = -out05_multiply_2;
-    let mut sernum = 0_i32;
-    let out_tmp = &mut out[(fdata_all_buffer.pixel_num - cutoff) as usize..];
-
-    for i in 0..(cutoff as usize) {
-        let in_ = in_0[cutoff as usize - 1 - i] as i64;
-        let in_multiply_2_0 = in_ << 1;
-        if in_multiply_2_0 >= out05_multiply_2 {
-            out_tmp[i] = ((in_ * level_ as i64 + (1i64 << (30 - 1))) >> 30) as i32;
-            sernum += 1;
-        } else if in_multiply_2_0 <= n_out05_multiply_2 {
-            out_tmp[i] = ((in_ * n_level_ as i64 + (1i64 << (30 - 1))) >> 30) as i32;
-            sernum += 1;
-        } else {
-            out_tmp[i] = 0;
-        }
-    }
-    *fdata_q_len = sernum;
-    index = fdata_all_buffer.pixel_num - cutoff;
-    while index < fdata_all_buffer.pixel_num && out[index as usize] == 0_i32 {
-        index += 1;
-    }
-    if index == fdata_all_buffer.pixel_num {
-        return 0_i32;
-    }
-    fdata_all_buffer.pixel_num - index + (index & 1_i32)
-}
-fn fast_calc_step(
-    jump: f32,
-    per_pixel_number: i32,
-    pixel_number: i32,
-    offset_size: i32,
-    per_offset_size: i32,
-) -> f32 {
-    let tmp: f32 = jump * 0.8f32;
-    let sign_tmp1: i32 = per_pixel_number - pixel_number;
-    let sign_tmp2: i32 = offset_size - per_offset_size;
-    (if sign_tmp2 > 0_i32 {
-        (sign_tmp1 / sign_tmp2) as f32 * 0.2f32
-    } else {
-        (-sign_tmp1 / -sign_tmp2) as f32 * 0.2f32
-    }) + tmp
-}
-fn lhdc_enc_lossy_nbyte_estimation(
-    fdata_all_buffer: &mut fdata_all_buffer_struct,
-    channel: usize,
-) -> i32 {
-    let fdata_ch_buffer = &mut fdata_all_buffer.fdata_ch_buffer[channel];
-    let target_range = fdata_all_buffer.target_range;
-    let target_range_bottom = fdata_all_buffer.target_range_bottom;
-
-    let mut offset = fdata_ch_buffer.offset_step;
-    let mut offset_tbl_size_bottom = (1_i32 << 9 as libc::c_int) - 1 as libc::c_int;
-    let mut offset_tbl_size_top = -1_i32;
-    let mut offset_size = fdata_ch_buffer.offset_size;
-    let mut per_offset_size = offset_size;
-    if offset_size < fdata_all_buffer.fdata_enc_buffer.jump_level_top {
-        offset_size = fdata_all_buffer.fdata_enc_buffer.jump_level_top;
-        per_offset_size = offset_size;
-    }
-    let mut pixel_number = 0_i32;
-    loop {
-        let mut level = fdata_all_buffer.level_table.level(offset_size);
-        let tmp_out = lhdc_enc_lossy_freq_level(&mut *fdata_all_buffer, level);
-        let mut ncz_in = &mut fdata_all_buffer.fdata_enc_buffer.level.valid;
-        *ncz_in = tmp_out;
-        if *ncz_in < 4_i32 {
-            *ncz_in = 4_i32;
-        }
-        let per_pixel_number = pixel_number;
-        pixel_number = lhdc_enc_nbyte_esti(&mut *fdata_all_buffer);
-        if pixel_number > target_range {
-            offset_tbl_size_top = offset_size;
-            if offset_tbl_size_top == offset_tbl_size_bottom - 1_i32 {
-                offset_size = offset_tbl_size_bottom;
-                level = fdata_all_buffer.level_table.level(offset_size);
-                let tmp_out = lhdc_enc_lossy_freq_level(&mut *fdata_all_buffer, level);
-                ncz_in = &mut fdata_all_buffer.fdata_enc_buffer.level.valid;
-                *ncz_in = tmp_out;
-                if *ncz_in < 4_i32 {
-                    *ncz_in = 4_i32;
-                }
-                pixel_number = lhdc_enc_nbyte_esti(&mut *fdata_all_buffer);
-                break;
-            }
-        } else {
-            if pixel_number >= target_range_bottom {
-                break;
-            }
-            if offset_size <= fdata_all_buffer.fdata_enc_buffer.jump_level_top {
-                break;
-            }
-            offset_tbl_size_bottom = offset_size;
-            if offset_size > fdata_all_buffer.level_table.start + 1_i32 {
-                if offset_tbl_size_bottom == offset_tbl_size_top + 1_i32 {
-                    break;
-                }
-            } else {
-                offset_size -= 1;
-                continue;
-            }
-        }
-        if offset_size != per_offset_size {
-            offset = fast_calc_step(
-                offset,
-                per_pixel_number,
-                pixel_number,
-                offset_size,
-                per_offset_size,
-            );
-        }
-        per_offset_size = offset_size;
-        offset_size += ((pixel_number - target_range) as f32 / offset) as i32;
-        if offset_size == per_offset_size {
-            offset_size = if pixel_number < target_range {
-                offset_size -= 1;
-                offset_size
-            } else {
-                offset_size += 1;
-                offset_size
-            };
-        }
-        offset_size = if offset_size <= fdata_all_buffer.level_table.start {
-            fdata_all_buffer.level_table.start + 1_i32
-        } else {
-            offset_size
-        };
-        if offset_size > offset_tbl_size_bottom {
-            offset_size = offset_tbl_size_bottom - 1_i32;
-        } else if offset_size <= offset_tbl_size_top {
-            offset_size = offset_tbl_size_top + 1_i32;
-        }
-    }
-    let fdata_ch_buffer = &mut fdata_all_buffer.fdata_ch_buffer[channel];
-    fdata_ch_buffer.offset_size = offset_size;
-    fdata_ch_buffer.offset_step = offset;
-    pixel_number
 }
 fn bit_write_uint(
     nbyte_program: &mut BitOutputter,
@@ -1189,86 +407,59 @@ fn lhdc_enc_lossy_nbyte_out(
     if nbyte > fdata_all_buffer.target_range {
         return Err(Error::TargetRange);
     }
-    let level = (fdata_all_buffer
+    let level_q30 = (fdata_all_buffer
         .level_table
         .level(fdata_ch_buffer.offset_size)
-        * (1_i32 << 30) as f32) as libc::c_int;
-    let n_level = -level;
+        * (1_i32 << 30) as f32) as u64;
     index = fdata_all_buffer.pixel_num - 1;
     while nbyte < fdata_all_buffer.target_range
         && index >= fdata_all_buffer.pixel_num - fdata_buffer.valid
     {
-        if fdata_buffer.fdata_q_quant[index as usize] != 0 {
-            let lossy_fdata =
-                fdata_enc_buffer.lossy_fdata_buf[(fdata_all_buffer.pixel_num - 1 - index) as usize];
-            let read_data_count = if lossy_fdata >= 0_i32 {
-                (lossy_fdata as libc::c_longlong * level as libc::c_longlong) as i32 >> 30
-            } else {
-                (lossy_fdata as libc::c_longlong * n_level as libc::c_longlong) as i32 >> 30
-            };
-            nbyte_program.write_bits(
-                (fdata_buffer.fdata_q_quant[index as usize] - read_data_count) as u32,
-                1,
-            )?;
+        let q = fdata_buffer.fdata_q_quant[index as usize] as u64;
+        if q != 0 {
+            let abs_x = fdata_enc_buffer.lossy_fdata_buf
+                [(fdata_all_buffer.pixel_num - 1 - index) as usize]
+                .unsigned_abs() as u64;
+            let refine_bit = u32::from(abs_x * level_q30 < (q << 30));
+            nbyte_program.write_bits(refine_bit, 1)?;
             nbyte += 1;
         }
         index -= 1;
     }
     nbyte += fdata_all_buffer.header_data_size;
-    while (nbyte + 8_i32) < fdata_all_buffer.enc_pixel_size_bits {
-        nbyte_program.write_bits(0, 8)?;
-        nbyte += 8_i32;
+    let mut rem = fdata_all_buffer.enc_pixel_size_bits - nbyte;
+    while rem > 0 {
+        let chunk = rem.min(32);
+        nbyte_program.write_bits(0, chunk as u32)?;
+        rem -= chunk;
     }
-    nbyte_program.zero_pad()?;
     Ok(fdata_all_buffer.enc_pixel_size_bits)
 }
 
+fn lhdc_enc_lossy_nbyte_out_pack(
+    fdata_all_buffer: &mut fdata_all_buffer_struct,
+    enc_arith: &mut arith::EncoderBase,
+    nbyte_program: &mut BitOutputter,
+    channel: i32,
+) -> i32 {
+    lhdc_enc_lossy_nbyte_out(fdata_all_buffer, enc_arith, nbyte_program, channel).unwrap_or(-2)
+}
+
 fn encode_lossy_channel(
+    ws: &mut PerceptualWorkspace,
     fdata_all_buffer: &mut fdata_all_buffer_struct,
     enc_arith_s: &mut arith::EncoderBase,
     data_l_out: &mut [u32],
-    channel: i32,
+    channel: usize,
 ) -> i32 {
-    lhdc_enc_lossy_nbyte_estimation(&mut *fdata_all_buffer, channel as usize);
-    let mut bo = loop {
-        let mut bo = BitOutputter::new(data_l_out);
-
-        let mut density_size_enc =
-            lhdc_enc_lossy_nbyte_out(fdata_all_buffer, enc_arith_s, &mut bo, channel).unwrap_or(-2);
-        if density_size_enc > 0_i32 {
-            break bo;
-        }
-        let fdata_buffer: &mut fdata_buffer_struct = &mut fdata_all_buffer.fdata_enc_buffer.level;
-        density_size_enc = fdata_buffer.fdata_q_true_len - fdata_buffer.fdata_q_esti_len;
-        let offset = fdata_all_buffer.pixel_num - fdata_buffer.valid;
-        let mut data = &fdata_buffer.fdata_q_quant[offset as usize..];
-        let mut read_data_byte: &mut [i32] = &mut fdata_buffer.fdata_q_quant_rem;
-        let mut bit_len = 0_i32;
-        loop {
-            if data[0] != 0 && data[1] != 0 {
-                fdata_buffer.fdata_q_len -= 2;
-                density_size_enc -= 2;
-                bit_len += 40;
-            } else if data[0] == 0 && data[1] == 0 {
-                bit_len += 8_i32;
-            } else if data[0] != 0 && data[1] == 0 || data[0] == 0 && data[1] != 0 {
-                fdata_buffer.fdata_q_len -= 1;
-                density_size_enc -= 1;
-                bit_len += 20_i32;
-                bit_len += 4_i32;
-            }
-            density_size_enc -= read_data_byte[0] + read_data_byte[1];
-            fdata_buffer.valid -= 2_i32;
-            data = &data[2..];
-            read_data_byte = &mut read_data_byte[2..];
-            if density_size_enc <= bit_len >> 4_i32 {
-                break;
-            }
-        }
-        lhdc_enc_nbyte_esti(fdata_all_buffer);
-    };
-
-    bo.clear().expect("Error unhandled in original code") as i32
+    encode_lossy_channel_perceptual(
+        ws,
+        fdata_all_buffer,
+        enc_arith_s,
+        data_l_out,
+        channel,
+        lhdc_enc_lossy_nbyte_out_pack,
+    )
 }
 
 pub fn lhdc_enc_top(
@@ -1277,30 +468,35 @@ pub fn lhdc_enc_top(
     data_r_out_size: &mut i32,
     ctx: &mut Context,
 ) {
-    let data_l_out = &mut ctx.encoded_data_ch0;
-    let data_r_out = &mut ctx.encoded_data_ch1;
-    let fdata_all_buffer = &mut ctx.ebuffer;
-    let mut channel = 0_i32;
-    let mut outs = [data_l_out, data_r_out];
-    let mut sizes = [data_l_out_size, data_r_out_size];
-    while channel < fdata_all_buffer.ch_num {
-        let data_l_out = &mut outs[channel as usize];
-        let data_l_out_size = &mut sizes[channel as usize];
-        let ori_input_pcm = &mut (fdata_all_buffer.frequency_mem).frequency_buffers.freq_data
-            [fdata_all_buffer.pixel_ov_num as usize..];
-        let pixel_num = fdata_all_buffer.pixel_num;
-        ori_input_pcm[..pixel_num as usize].copy_from_slice(
-            &data_in[(pixel_num * channel) as usize..(pixel_num * (channel + 1)) as usize],
+    let ch_num = (ctx.ebuffer.ch_num.max(0) as usize).min(2);
+    let pixel_num = ctx.ebuffer.pixel_num as usize;
+    let mut channel = 0usize;
+    while channel < ch_num {
+        let ch_pcm = &data_in[pixel_num * channel..pixel_num * (channel + 1)];
+        mdct_and_avg_eng(&mut ctx.ebuffer, &mut ctx.perceptual_ws, ch_pcm, channel);
+        let out_words = if channel == 0 {
+            &mut ctx.encoded_data_ch0[..]
+        } else {
+            &mut ctx.encoded_data_ch1[..]
+        };
+        let written = encode_lossy_channel(
+            &mut ctx.perceptual_ws,
+            &mut ctx.ebuffer,
+            &mut ctx.enc_arith_s,
+            out_words,
+            channel,
         );
-        (fdata_all_buffer.frequency_mem)
-            .frequency_process_ch_num
-            .set_offset((fdata_all_buffer.freqency_ov_top * channel) as usize);
-        lhdc_enc_lossy_freq_process(fdata_all_buffer, channel);
-        **data_l_out_size =
-            encode_lossy_channel(fdata_all_buffer, &mut ctx.enc_arith_s, *data_l_out, channel);
+        if channel == 0 {
+            *data_l_out_size = written;
+        } else {
+            *data_r_out_size = written;
+        }
+        if written < 0 {
+            return;
+        }
         channel += 1;
     }
-    fdata_all_buffer.frame_count += 1;
+    ctx.ebuffer.frame_count += 1;
 }
 fn lhdc_enc_lossy_nbyte_num_read(channel: i32, khz: i32, ms: i32, bitrate: i32) -> i32 {
     let mut frame_len = bitrate * ms / (8_i32 * 1000 * 10 * channel);
@@ -1318,16 +514,9 @@ pub fn lhdc_enc_init(
     bitrate: i32,
     ctx: &mut Context,
 ) -> Result<()> {
-    if !(1_i32..=8_i32).contains(&channel)
+    if !(1_i32..=2_i32).contains(&channel)
         || resolution != 16 && resolution != 24
-        || khz != 8000
-            && khz != 16000
-            && khz != 24000
-            && khz != 32000
-            && khz != 44100
-            && khz != 48000
-            && khz != 96000
-            && khz != 192000
+        || !matches!(khz, 44100 | 48000 | 96000 | 192000)
         || ms != 50
         || !(0..=6_400_000).contains(&bitrate)
     {
@@ -1444,15 +633,14 @@ pub fn lhdc_enc_encode(
     }
 
     if !lossless_active {
-        let mut input_buffer_size_ch0: i32 = 0;
-        let mut input_buffer_size_ch1: i32 = 1;
-        lhdc_enc_top(
-            input_buffer_top,
-            &mut input_buffer_size_ch0,
-            &mut input_buffer_size_ch1,
-            ctx,
-        );
-        let ch_num = ctx.ebuffer.ch_num;
+        let mut ch0_out_bits: i32 = 0;
+        let mut ch1_out_bits: i32 = 0;
+        lhdc_enc_top(input_buffer_top, &mut ch0_out_bits, &mut ch1_out_bits, ctx);
+        let ch_num = ctx.ebuffer.ch_num.clamp(0, 2);
+        if ch0_out_bits < 0 || (ch_num >= 2 && ch1_out_bits < 0) {
+            *output_frame_size = 0;
+            return;
+        }
         let copy_len = ctx.ebuffer.enc_pixel_size_byte as usize;
         encoded_data_encrypt(&mut ctx.encoded_data_ch0);
         if ch_num >= 2 {
@@ -1472,8 +660,6 @@ pub fn lhdc_enc_encode(
 
     let ch_num = (ctx.ebuffer.ch_num as usize).min(2);
     let pixel_num = ctx.ebuffer.pixel_num as usize;
-    let pixel_ov_num = ctx.ebuffer.pixel_ov_num as usize;
-    let freqency_ov_top = ctx.ebuffer.freqency_ov_top as usize;
     let copy_len = ctx.ebuffer.enc_pixel_size_byte as usize;
     let khz = ctx.ebuffer.khz as u32;
     let bps = ctx.ebuffer.resolution as u8;
@@ -1493,14 +679,7 @@ pub fn lhdc_enc_encode(
     let mut ch_lossless = [false; 2];
     for ch in 0..ch_num {
         let ch_pcm = &input_buffer_top[pixel_num * ch..pixel_num * (ch + 1)];
-        let ori_input_pcm =
-            &mut ctx.ebuffer.frequency_mem.frequency_buffers.freq_data[pixel_ov_num..];
-        ori_input_pcm[..pixel_num].copy_from_slice(ch_pcm);
-        ctx.ebuffer
-            .frequency_mem
-            .frequency_process_ch_num
-            .set_offset(freqency_ov_top * ch);
-        lhdc_enc_lossy_freq_process(&mut ctx.ebuffer, ch as i32);
+        mdct_and_avg_eng(&mut ctx.ebuffer, &mut ctx.perceptual_ws, ch_pcm, ch);
 
         let avg_eng = ctx.ebuffer.fdata_enc_buffer.lossy_fdata_ave;
         let ch_words = if ch == 0 {
@@ -1521,8 +700,20 @@ pub fn lhdc_enc_encode(
             let _ = ll.record_lossy_fallback(ch, ch_pcm);
         }
 
-        if !ch_lossless[ch] && !raw_fits_mtu {
-            encode_lossy_channel(&mut ctx.ebuffer, &mut ctx.enc_arith_s, ch_words, ch as i32);
+        if ch_lossless[ch] {
+            ctx.ebuffer.fdata_ch_buffer[ch].has_prev_frame = false;
+        } else if !raw_fits_mtu {
+            if encode_lossy_channel(
+                &mut ctx.perceptual_ws,
+                &mut ctx.ebuffer,
+                &mut ctx.enc_arith_s,
+                ch_words,
+                ch,
+            ) < 0
+            {
+                *output_frame_size = 0;
+                return;
+            }
             encoded_data_encrypt(ch_words);
         }
     }
@@ -1552,7 +743,7 @@ pub fn lhdc_enc_encode(
             }
         }
         if !raw_emitted {
-            // Raw packing failed unexpectedly; run lossy MDCT fallback without panicking.
+            // Raw packing failed unexpectedly; run lossy MDCT fallback using preserved `raw_mdct[ch]`.
             for (ch, &is_ll) in ch_lossless.iter().enumerate().take(ch_num) {
                 if !is_ll {
                     let ch_words = if ch == 0 {
@@ -1560,14 +751,23 @@ pub fn lhdc_enc_encode(
                     } else {
                         &mut ctx.encoded_data_ch1[..]
                     };
-                    encode_lossy_channel(
+                    if encode_lossy_channel(
+                        &mut ctx.perceptual_ws,
                         &mut ctx.ebuffer,
                         &mut ctx.enc_arith_s,
                         ch_words,
-                        ch as i32,
-                    );
+                        ch,
+                    ) < 0
+                    {
+                        *output_frame_size = 0;
+                        return;
+                    }
                     encoded_data_encrypt(ch_words);
                 }
+            }
+        } else {
+            for ch_buf in ctx.ebuffer.fdata_ch_buffer.iter_mut().take(ch_num) {
+                ch_buf.has_prev_frame = false;
             }
         }
     }

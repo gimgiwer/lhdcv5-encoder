@@ -38,6 +38,12 @@ impl FrequencyBuffers {
             fft_coef_out: copybox(Default::default(), max_frame_size / 2),
         }
     }
+    pub fn reset(&mut self) {
+        self.freq_data.fill(0);
+        self.fft_iv.fill(0);
+        self.fft_coef_in.fill(Default::default());
+        self.fft_coef_out.fill(Default::default());
+    }
 }
 
 pub struct RepeatingChannels {
@@ -51,6 +57,10 @@ impl RepeatingChannels {
             offset: 0,
             repeat_size_top: copybox(0, max_frequency_repeating * ch),
         }
+    }
+    pub fn reset(&mut self) {
+        self.offset = 0;
+        self.repeat_size_top.fill(0);
     }
     pub fn repeat_size_top(&mut self) -> &mut [i32] {
         &mut self.repeat_size_top[self.offset..]
@@ -86,6 +96,8 @@ impl Top {
         self.num3 = repeating / 2;
         self.num4 = (frequency_size - self.num1 - repeating) / 2;
         self.offset_num = sft_num;
+        self.frequency_process_ch_num.reset();
+        self.frequency_buffers.reset();
 
         self.resolve()
     }

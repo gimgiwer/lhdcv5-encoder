@@ -18,7 +18,6 @@ use crate::enc::process::lhdc_enc_lossy_frame_length_program;
 use crate::lhdc_enc::lhdc_enc_freq_process::*;
 use crate::lhdc_enc::lhdc_enc_header::SegmentSettings;
 use crate::math::log_2;
-use zerocopy::IntoBytes;
 
 pub struct fdata_buffer_struct {
     pub fdata_q_quant: Box<[i32]>,
@@ -29,7 +28,6 @@ pub struct fdata_buffer_struct {
     pub symbol_flag: libc::c_int,
     pub fdata_q_size: libc::c_int,
     pub fdata_q_len: libc::c_int,
-    pub fdata_q_esti_len: libc::c_int,
     pub fdata_q_true_len: libc::c_int,
 }
 
@@ -43,12 +41,14 @@ impl fdata_buffer_struct {
             fdata_q_quant: copybox(0, max_frame_size),
             fdata_q_quant_rem: copybox(0, max_frame_size),
             fdata_q_quant_bit_num: copybox(0, half_max_lossy_umem8_len + 1),
-            fdata_q_quant_2_symbol: copybox(0, max_frame_size),
+            fdata_q_quant_2_symbol: copybox(
+                0,
+                (half_max_lossy_umem8_len * 2).max(4800).div_ceil(4),
+            ),
             valid: 0,
             symbol_flag: 0,
             fdata_q_size: 0,
             fdata_q_len: 0,
-            fdata_q_esti_len: 0,
             fdata_q_true_len: 0,
         }
     }
@@ -56,7 +56,6 @@ impl fdata_buffer_struct {
 
 pub struct fdata_enc_buffer_struct {
     pub lossy_fdata_buf: Box<[i32]>,
-    pub freqency_segment: [libc::c_int; 32],
     pub lossy_fdata_ave: libc::c_int,
     pub lossy_jump_adus_parameter: [libc::c_uchar; 31],
     pub lossy_jump_adus_num: libc::c_int,
@@ -83,7 +82,6 @@ impl fdata_enc_buffer_struct {
     ) -> Self {
         Self {
             lossy_fdata_buf: copybox(0, Self::count_calc(ms_max, khz_max, max_frame_size)),
-            freqency_segment: [0; 32],
             lossy_fdata_ave: 0,
             lossy_jump_adus_parameter: [0; 31],
             lossy_jump_adus_num: 0,
@@ -93,10 +91,23 @@ impl fdata_enc_buffer_struct {
     }
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone)]
 pub struct fdata_ch_buffer_struct {
     pub offset_size: libc::c_int,
-    pub offset_step: f32,
+    pub prev_band_energy: [f32; 32],
+    pub prev_total_energy: f32,
+    pub has_prev_frame: bool,
+}
+
+impl Default for fdata_ch_buffer_struct {
+    fn default() -> Self {
+        Self {
+            offset_size: 0,
+            prev_band_energy: [-120.0; 32],
+            prev_total_energy: 0.0,
+            has_prev_frame: false,
+        }
+    }
 }
 
 pub struct fdata_all_buffer_struct {
@@ -119,8 +130,6 @@ pub struct fdata_all_buffer_struct {
     pub enc_pixel_size_byte: libc::c_int,
     pub enc_pixel_size_bits: libc::c_int,
     pub target_range: libc::c_int,
-    pub target_range_bottom: libc::c_int,
-    pub esti_diff_value: libc::c_int,
     pub level_table: LevelTable,
     pub segment_setting: SegmentSettings,
     pub segment_cutoff: libc::c_int,
@@ -135,12 +144,6 @@ pub struct fdata_all_buffer_struct {
 }
 
 impl fdata_all_buffer_struct {
-    pub fn lossy_data_not_change(&mut self) -> &mut [u8] {
-        self.fdata_enc_buffer
-            .level
-            .fdata_q_quant_bit_num
-            .as_mut_bytes()
-    }
     pub fn new(
         khz_top: i32,
         ms_top: i32,
@@ -185,8 +188,6 @@ impl fdata_all_buffer_struct {
             enc_pixel_size_byte: 0,
             enc_pixel_size_bits: 0,
             target_range: 0,
-            target_range_bottom: 0,
-            esti_diff_value: 0,
             level_table: LevelTable::new(),
             segment_setting: SegmentSettings::default(),
             segment_cutoff: 0,
@@ -227,8 +228,11 @@ impl fdata_all_buffer_struct {
         if result != 0 {
             return result;
         }
-        self.fdata_ch_buffer[0].offset_step = 8704.0f32 / ((1 as libc::c_int) << 9) as f32;
-        self.fdata_ch_buffer[1].offset_step = self.fdata_ch_buffer[0].offset_step;
+        for ch_buf in &mut self.fdata_ch_buffer {
+            ch_buf.prev_band_energy = [-120.0; 32];
+            ch_buf.prev_total_energy = 0.0;
+            ch_buf.has_prev_frame = false;
+        }
         self.frequency_mem.reset(
             self.pixel_num * 2,
             self.pixel_ov_num,

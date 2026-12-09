@@ -190,35 +190,3 @@ impl<'a> Encoder<'a> {
 fn scale_of_probility(deno: u32) -> u32 {
     0x80000000 / deno
 }
-
-fn inverse_total(t: u32) -> u32 {
-    0x10000 / t
-}
-
-fn get_esti_total(cnt_tbl: &[u32], est_count: &mut [u32]) -> u32 {
-    est_count[..cnt_tbl.len()].copy_from_slice(cnt_tbl);
-    cnt_tbl.iter().sum()
-}
-
-fn bit_esti(count: u32, inverse_all: u32) -> f32 {
-    let vxf = count.wrapping_mul(inverse_all) as f32 * (1.0f32 / 65536.0f32);
-    let mut y = vxf.to_bits() as f32;
-    y *= 1.192_092_9e-7_f32;
-    126.942_696_f32 - y
-}
-
-pub fn esti(udata8: &[u8], counting_table: &[u32]) -> i32 {
-    let mut data_count: [u32; 5] = [0; 5];
-    let mut all = get_esti_total(counting_table, &mut data_count);
-    for elem in udata8 {
-        data_count[*elem as usize] += 1;
-    }
-    all += udata8.len() as u32;
-    let inverse_all = inverse_total(all);
-    let mut est_sum = 0.0;
-    for i in 0..counting_table.len() {
-        let est_bits = bit_esti(data_count[i], inverse_all);
-        est_sum += (data_count[i]).wrapping_sub(counting_table[i]) as f32 * est_bits;
-    }
-    est_sum as i32
-}

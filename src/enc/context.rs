@@ -17,6 +17,7 @@ use crate::lhdc_api::lhdc_api_internal::LHDC_ENC_MODE_OPTION_0;
 use crate::lhdc_enc::lhdc_enc_header::{Header, VERSION_INDEX};
 use crate::lhdc_enc::lhdc_enc_workspace::fdata_all_buffer_struct;
 use crate::lhdc_enc::lossless::{LosslessEncoder, MAX_CH_BYTES};
+use crate::lhdc_enc::perceptual::PerceptualWorkspace;
 use thiserror::Error;
 
 pub const ENCODED_CH_WORDS: usize = MAX_CH_BYTES / 4;
@@ -30,6 +31,7 @@ pub struct Context {
     pub hdr_s: Header,
     pub ebuffer: fdata_all_buffer_struct,
     pub enc_arith_s: arith::EncoderBase,
+    pub perceptual_ws: PerceptualWorkspace,
     pub encoded_data_ch0: [u32; ENCODED_CH_WORDS],
     pub encoded_data_ch1: [u32; ENCODED_CH_WORDS],
     pub lossless_enable: bool,
@@ -129,6 +131,7 @@ impl Context {
                 max_frequency_repeating as i32,
             ),
             enc_arith_s: arith::EncoderBase::default(),
+            perceptual_ws: PerceptualWorkspace::new(max_frame_size, max_lossy_umem8_len),
             encoded_data_ch0: [0; ENCODED_CH_WORDS],
             encoded_data_ch1: [0; ENCODED_CH_WORDS],
             lossless_enable: false,
