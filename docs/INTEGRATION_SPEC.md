@@ -22,6 +22,7 @@ Downstream consumers (`a2dp-codec-lhdc.c` in PipeWire and `a2dp_vendor_lhdcv5` i
 | --- | --- | --- |
 | `lhdcv5BT_get_bitrate` | Query active target bitrate (kbps) | Required by PipeWire `a2dp-codec-lhdc.c` and AOSP. |
 | `lhdcv5BT_set_bitrate` | Set active bitrate (`bitrate_inx`) | Required by PipeWire ABR and AOSP. |
+| `lhdcv5BT_set_bitrate_bps` | Set target bitrate in bps (`uint32_t bitrate_bps`) | Clamps non-zero values to `[table[min_inx]*1000, table[max_inx]*1000]`; rejects `0` with `-1`; updates `lossless_on` at `>= table[HIGH]*1000` when lossless is enabled. |
 | `lhdcv5BT_set_max_bitrate` | Set ABR/VBR upper ceiling (`bitrate_inx`) | Clamps ceiling; AOSP Rust drops values above `1000`. |
 | `lhdcv5BT_set_min_bitrate` | Set ABR/VBR lower floor (`bitrate_inx`) | Clamps floor. |
 | `lhdcv5BT_adjust_bitrate` | Run internal ABR/VBR step from BT `queueLength` | Invoked by AOSP and optional in PipeWire. |
@@ -239,13 +240,13 @@ Base crate: `vendor_ref/aosp-liblhdcv5/aosp/` (`Cargo.toml`, `src/lib.rs`, `src/
 | **Bitrate cap** (`enc/process.rs`) | `lhdc_enc_init` and `lhdc_enc_set_bitrate` originally rejected `bitrate > 1000000`. | Supports up to `1400` kbps (16-bit), `2100` kbps (24-bit 48k), `4200` kbps (24-bit 96k), plus `UNLIMIT = 1536000`. | Cap raised to `6_400_000` bps in `lhdc_enc_init` and `lhdc_enc_set_bitrate`; bitrate table selection caps 192 kHz / 24-bit at `1400` kbps when lossless is inactive. |
 | **Bitrate tables** (`lhdc_api_internal.rs`) | Lacks `HIGH2..HIGH5` lossless rows and `lless24` / `lless24_96k` tables; `AUTO = 9`. | Full 15-entry tables (`LOW0..UNLIMIT`, `900..1400`, `1350..2100`, `2700..4200`); `AUTO = 13`. | 15-entry tables active in `lhdc_api.rs` and `lhdc_api_internal.rs`; `13 = Auto`, `9..12 = High2..High5`. |
 | **Context & workspace fields** (`enc/context.rs`, `lhdc_enc_workspace.rs`) | Only lossy quantization/header state; no lossless enable/raw flags, lossless LPC buffers, or raw PCM fallback path. | `Context` / `workspace` tracks `is_lossless_enable`, `is_lossless_on`, `is_lossless_raw`, `lhdcv5_abr_para_t` lossless/VBR counters, and circular output packet buffer (`cirbuf`). | `Context`, `AbrVbrState`, `CircularBuffer`, and `LosslessEncoder` wired in `enc/context.rs`, `lhdc_api_internal.rs`, `cirbuf.rs`, and `lhdc_enc/lossless/`. |
-| **C ABI symbols** (`ffi.rs`, `include/lhdcv5BT.h`) | Exports 10 `lhdcv5BT_*` functions; `init_encoder` takes 7 args (ignores arg 7 `reserved`). | Adds `lhdcv5BT_set_lossless_raw_enable`, `lhdcv5BT_get_bitrate_inx`, `lhdcv5BT_set_target_bitrate_inx`, `lhdcv5BT_adjust_bitrate` (hybrid), `lhdcv5BT_set_abr_*`, V5.3.0.1 lossless enable/status getters. | Exports 21 `lhdcv5BT_*` shims in `src/ffi.rs` (`include/lhdcv5BT.h`, `lhdcv5.pc.in`, `build.rs` SONAME `liblhdcv5.so`) without panicking on null/overlapping/unaligned pointers; interprets arg 7 of `lhdcv5BT_init_encoder` as `is_lossless_enable` and exports `lhdcv5BT_init_encoder_ex`. |
+| **C ABI symbols** (`ffi.rs`, `include/lhdcv5BT.h`) | Exports 10 `lhdcv5BT_*` functions; `init_encoder` takes 7 args (ignores arg 7 `reserved`). | Adds `lhdcv5BT_set_lossless_raw_enable`, `lhdcv5BT_get_bitrate_inx`, `lhdcv5BT_set_target_bitrate_inx`, `lhdcv5BT_adjust_bitrate` (hybrid), `lhdcv5BT_set_abr_*`, V5.3.0.1 lossless enable/status getters. | Exports 22 `lhdcv5BT_*` shims in `src/ffi.rs` (`include/lhdcv5BT.h`, `lhdcv5.pc.in`, `build.rs` SONAME `liblhdcv5.so`) without panicking on null/overlapping/unaligned pointers; interprets arg 7 of `lhdcv5BT_init_encoder` as `is_lossless_enable` and exports `lhdcv5BT_init_encoder_ex` and `lhdcv5BT_set_bitrate_bps`. |
 
 ### 4.2 Rust module layout
 
 ```text
 ├── build.rs                         # Sets cdylib SONAME=liblhdcv5.so
-├── include/lhdcv5BT.h               # Self-contained C ABI header (21 lhdcv5BT_* declarations)
+├── include/lhdcv5BT.h               # Self-contained C ABI header (22 lhdcv5BT_* declarations)
 ├── lhdcv5.pc.in                     # pkg-config template (-llhdcv5)
 └── src/
     ├── lib.rs

@@ -70,6 +70,7 @@ Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `
 
 - `lhdcv5BT_init_encoder` uses the 7-parameter AOSP/PipeWire layout and interprets the 7th slot (`is_lossless_enable`) directly (`0` preserves lossy-only encoding).
 - `lhdcv5BT_init_encoder_ex` accepts the 8-parameter layout with explicit `frame_duration` (`25` for 2.5 ms, `50` for 5.0 ms, `100` for 10 ms).
+- `lhdcv5BT_set_bitrate_bps` sets continuous bps targets clamped to `[table[min]*1000, table[max]*1000]` (preserving `lhdcv5BT_get_bitrate` in kbps) and defers frame-size/packetizer and lossless transitions to packet boundaries.
 - Lossless and MTU controls: `lhdcv5BT_set_lossless_enable`, `lhdcv5BT_get_lossless_status`, `lhdcv5BT_set_lossless_raw_enable`, `lhdcv5BT_get_lossless_raw_enabled`, and `lhdcv5BT_set_current_mtu`.
 - `lhdcv5BT_encode` writes into `p_out_buf[..out_buf_bytes]` and returns `LHDC_FRET_BUF_NOT_ENOUGH` (`-11`) if `out_buf_bytes` is too small without mutating queued input frames.
 
