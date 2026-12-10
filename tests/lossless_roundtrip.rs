@@ -575,3 +575,359 @@ fn context_full_pipeline_hybrid_fallback_raw_and_mtu_cap() {
         }
     }
 }
+
+#[test]
+fn context_runtime_lossy_to_lossless_tdac_transitions() {
+    let cases = [
+        // (sr, bps, interval, mtu, amp)
+        (44100u32, 16u8, LHDC_ENC_INTERVAL_20MS, 1000u32, 0.01f64),
+        (44100u32, 24u8, LHDC_ENC_INTERVAL_20MS, 1500u32, 0.05f64),
+        (48000u32, 16u8, LHDC_ENC_INTERVAL_20MS, 1000u32, 0.01f64),
+        (48000u32, 24u8, LHDC_ENC_INTERVAL_20MS, 1392u32, 0.05f64),
+        (96000u32, 24u8, 10u32, 2820u32, 0.05f64),
+    ];
+
+    for (sr, bps, interval, mtu, amp) in cases {
+        let n = if sr == 96000 { 480usize } else { 240usize };
+        let m = if sr == 96000 { 192usize } else { 96usize };
+        let total_frames = 42usize; // 12 lossy -> 10 lossless -> 10 lossy -> 10 lossless
+        let pcm = sine_stereo(total_frames, n, u32::from(bps), 610.0, 1490.0, amp);
+
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(
+            sr,
+            u32::from(bps),
+            LHDC_QUALITY_HIGH5,
+            LHDC_FRAME_5MS,
+            mtu,
+            interval,
+            false,
+        )
+        .unwrap();
+
+        let mut out_buf = vec![0u8; 8192];
+        let mut decoded_frames = Vec::with_capacity(total_frames);
+        let mut lossless_enabled = false;
+
+        let mut push_phase = |start: usize, count: usize, ll_on: bool| {
+            if ll_on != lossless_enabled {
+                ctx.set_lossless_enable(ll_on).unwrap();
+                lossless_enabled = ll_on;
+            }
+            let params = StreamParams {
+                sr,
+                bps: u32::from(bps),
+                interval: 50,
+                raw_mode: false,
+                lossless_enable: ll_on,
+            };
+            let mut phase_frames = 0usize;
+            for f in start..(start + count) {
+                let slice = &pcm[f * n * 2..(f + 1) * n * 2];
+                let pcm_bytes = pack_pcm(slice, u32::from(bps));
+                let mut written = 0u32;
+                let mut out_frames = 0u32;
+                ctx.enc_process(&pcm_bytes, &mut out_buf, &mut written, &mut out_frames)
+                    .unwrap();
+                assert!(
+                    written <= mtu,
+                    "sr={sr} bps={bps} f={f}: written {written} > mtu {mtu}"
+                );
+                if out_frames > 0 {
+                    let dec =
+                        decode_packet(&out_buf[..written as usize], out_frames as usize, &params)
+                            .unwrap();
+                    phase_frames += dec.len();
+                    decoded_frames.extend(dec);
+                }
+            }
+            assert_eq!(
+                phase_frames, count,
+                "sr={sr} bps={bps} ll_on={ll_on}: packet queue not flushed cleanly at boundary"
+            );
+        };
+
+        // 12 lossy -> 10 lossless -> 10 lossy -> 10 lossless
+        push_phase(0, 12, false);
+        push_phase(12, 10, true);
+        push_phase(22, 10, false);
+        push_phase(32, 10, true);
+        assert_eq!(decoded_frames.len(), total_frames);
+
+        for (f, df) in decoded_frames.iter().enumerate() {
+            let is_lossless_phase = (12..22).contains(&f) || (32..42).contains(&f);
+            if !is_lossless_phase {
+                assert!(
+                    df.all_lossy(),
+                    "sr={sr} bps={bps} f={f}: expected lossy frame"
+                );
+                continue;
+            }
+
+            assert!(
+                df.all_lossless(),
+                "sr={sr} bps={bps} f={f}: expected lossless frame"
+            );
+            let expected_mode = if f == 12 || f == 32 { 1 } else { 0 };
+            for ch in 0..2 {
+                match df.channels[ch].kind {
+                    ChannelKind::Lossless { lpc_mode, .. } => {
+                        assert_eq!(
+                            lpc_mode, expected_mode,
+                            "sr={sr} bps={bps} f={f} ch={ch}: wrong lpc_mode"
+                        );
+                    }
+                    ref other => panic!("expected lossless, got {other:?}"),
+                }
+                let ref_cur = frame_ch(&pcm, n, f, ch);
+                let dec_pcm = df.channels[ch].pcm.as_deref().unwrap();
+                let max_abs_err = dec_pcm
+                    .iter()
+                    .zip(ref_cur.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .max()
+                    .unwrap_or(0);
+                assert_eq!(
+                    max_abs_err, 0,
+                    "sr={sr} bps={bps} f={f} ch={ch}: non-zero PCM error"
+                );
+
+                if expected_mode == 1 {
+                    let prev_ch = frame_ch(&pcm, n, f - 1, ch);
+                    let exp_prefix = expected_prefix(&prev_ch[n - m..]);
+                    let block = df.channels[ch].block.as_deref().unwrap();
+                    assert_eq!(block.len(), m + n);
+                    assert_eq!(
+                        &block[..m],
+                        exp_prefix.as_slice(),
+                        "sr={sr} bps={bps} f={f} ch={ch}: TDAC crossfade prefix mismatch"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn context_lossy_to_lossless_warmup_overflow_recovers_cleanly() {
+    for (bps, mtu) in [(16u32, 1000u32), (24u32, 1392u32)] {
+        let n = 240usize;
+        let m = 96usize;
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(
+            48000,
+            bps,
+            LHDC_QUALITY_HIGH5,
+            LHDC_FRAME_5MS,
+            mtu,
+            LHDC_ENC_INTERVAL_20MS,
+            false,
+        )
+        .unwrap();
+
+        // Full-scale lossy frames whose tail overflows lpc_mode=1 reduced warmup widths.
+        let loud_lossy = sine_stereo(4, n, bps, 500.0, 1100.0, 1.0);
+        // Transition to low-amplitude signal: frame 4 falls back to lossy (`ch1` via
+        // `WarmupOverflow`, `ch0` via `BudgetOverflow`) while recording the quiet tail;
+        // frame 5 enters lossless cleanly via `lpc_mode=1`, and frame 6+ runs `lpc_mode=0`.
+        let gentle_pcm = sine_stereo(4, n, bps, 700.0, 1300.0, 0.005);
+
+        let mut out_buf = vec![0u8; 4096];
+        let params_lossy = StreamParams {
+            sr: 48000,
+            bps,
+            interval: 50,
+            raw_mode: false,
+            lossless_enable: false,
+        };
+        for f in 0..4 {
+            let pcm_bytes = pack_pcm(&loud_lossy[f * n * 2..(f + 1) * n * 2], bps);
+            let mut written = 0u32;
+            let mut out_frames = 0u32;
+            ctx.enc_process(&pcm_bytes, &mut out_buf, &mut written, &mut out_frames)
+                .unwrap();
+            assert_eq!(out_frames, 1);
+            let dec = decode_packet(&out_buf[..written as usize], 1, &params_lossy).unwrap();
+            assert!(dec[0].all_lossy());
+        }
+
+        ctx.set_lossless_enable(true).unwrap();
+        let params_ll = StreamParams {
+            sr: 48000,
+            bps,
+            interval: 50,
+            raw_mode: false,
+            lossless_enable: true,
+        };
+
+        let mut modes = Vec::new();
+        for f in 0..4 {
+            let pcm_bytes = pack_pcm(&gentle_pcm[f * n * 2..(f + 1) * n * 2], bps);
+            let mut written = 0u32;
+            let mut out_frames = 0u32;
+            ctx.enc_process(&pcm_bytes, &mut out_buf, &mut written, &mut out_frames)
+                .unwrap();
+            assert_eq!(out_frames, 1);
+            let dec = decode_packet(&out_buf[..written as usize], 1, &params_ll).unwrap();
+            let df = &dec[0];
+            if df.all_lossy() {
+                modes.push(None);
+            } else {
+                assert!(df.all_lossless());
+                let mut frame_mode = None;
+                for ch in 0..2 {
+                    let ch_mode = match df.channels[ch].kind {
+                        ChannelKind::Lossless { lpc_mode, .. } => lpc_mode,
+                        _ => unreachable!(),
+                    };
+                    if let Some(m0) = frame_mode {
+                        assert_eq!(ch_mode, m0, "bps={bps} f={f}: channel lpc_mode mismatch");
+                    } else {
+                        frame_mode = Some(ch_mode);
+                    }
+                    if ch_mode == 1 {
+                        let prev_f = f
+                            .checked_sub(1)
+                            .expect("lpc_mode=1 cannot occur on frame 0 without prior lossy tail");
+                        let prev_ch = frame_ch(&gentle_pcm, n, prev_f, ch);
+                        let exp_prefix = expected_prefix(&prev_ch[n - m..]);
+                        let block = df.channels[ch].block.as_deref().unwrap();
+                        assert_eq!(block.len(), m + n);
+                        assert_eq!(&block[..m], exp_prefix.as_slice());
+                    }
+                    assert_eq!(
+                        df.channels[ch].pcm.as_deref().unwrap(),
+                        frame_ch(&gentle_pcm, n, f, ch).as_slice()
+                    );
+                }
+                modes.push(frame_mode);
+            }
+        }
+        assert_eq!(
+            modes,
+            vec![None, Some(1), Some(0), Some(0)],
+            "bps={bps}: expected fallback -> lpc_mode=1 -> lpc_mode=0"
+        );
+    }
+}
+
+#[test]
+fn context_reinit_resets_overlap_and_mono_lossy_to_lossless_records_ch0() {
+    use lhdcv5::enc::{
+        context::Context as EncContext,
+        process::{lhdc_enc_encode, lhdc_enc_init},
+    };
+
+    let n = 240usize;
+    let m = 96usize;
+    let pcm = sine_stereo(6, n, 16, 610.0, 1490.0, 0.01);
+    let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+    ctx.init_encoder_ex(
+        48000,
+        16,
+        LHDC_QUALITY_HIGH5,
+        LHDC_FRAME_5MS,
+        1000,
+        LHDC_ENC_INTERVAL_20MS,
+        false,
+    )
+    .unwrap();
+
+    let mut out_buf = vec![0u8; 4096];
+    let params_lossy = StreamParams {
+        sr: 48000,
+        bps: 16,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: false,
+    };
+    for f in 0..3 {
+        let pcm_bytes = pack_pcm(&pcm[f * n * 2..(f + 1) * n * 2], 16);
+        let mut written = 0u32;
+        let mut out_frames = 0u32;
+        ctx.enc_process(&pcm_bytes, &mut out_buf, &mut written, &mut out_frames)
+            .unwrap();
+        assert_eq!(out_frames, 1);
+        let dec = decode_packet(&out_buf[..written as usize], 1, &params_lossy).unwrap();
+        assert!(dec[0].all_lossy());
+    }
+
+    // Re-init resets overlap history so frame 0 starts cleanly in lpc_mode=0.
+    ctx.init_encoder_ex(
+        48000,
+        16,
+        LHDC_QUALITY_HIGH5,
+        LHDC_FRAME_5MS,
+        1000,
+        LHDC_ENC_INTERVAL_20MS,
+        true,
+    )
+    .unwrap();
+    let params_ll = StreamParams {
+        sr: 48000,
+        bps: 16,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: true,
+    };
+    let pcm_bytes = pack_pcm(&pcm[3 * n * 2..4 * n * 2], 16);
+    let mut written = 0u32;
+    let mut out_frames = 0u32;
+    ctx.enc_process(&pcm_bytes, &mut out_buf, &mut written, &mut out_frames)
+        .unwrap();
+    assert_eq!(out_frames, 1);
+    let dec = decode_packet(&out_buf[..written as usize], 1, &params_ll).unwrap();
+    assert!(dec[0].all_lossless());
+    for ch in 0..2 {
+        assert!(matches!(
+            dec[0].channels[ch].kind,
+            ChannelKind::Lossless { lpc_mode: 0, .. }
+        ));
+    }
+
+    // Mono encoder path (`ch_num == 1`): records only ch0 overlap during lossy frames.
+    let mut enc_ctx = EncContext::new(1, 48000, 50, 0).unwrap();
+    lhdc_enc_init(1, 16, 48000, 50, 900_000, &mut enc_ctx).unwrap();
+    enc_ctx.host_mtu = 1000;
+    let mut mono_out = [0u8; 2048];
+    let mut frame_size = 0i32;
+
+    for f in 0..3 {
+        let mut ch0_in = frame_ch(&pcm, n, f, 0);
+        lhdc_enc_encode(&mut ch0_in, &mut mono_out, &mut frame_size, &mut enc_ctx);
+        assert!(frame_size > 2);
+        let ll = enc_ctx.lossless_enc.as_ref().unwrap();
+        assert!(!ll.is_channel_prev_lossless(0));
+        assert!(ll.is_channel_prev_lossless(1));
+    }
+
+    enc_ctx.lossless_enable = true;
+    enc_ctx.lossless_on = true;
+    for (offset, expected_mode) in [(3usize, 1u8), (4usize, 0u8)] {
+        let mut ch0_in = frame_ch(&pcm, n, offset, 0);
+        let ch0_ref = ch0_in.clone();
+        lhdc_enc_encode(&mut ch0_in, &mut mono_out, &mut frame_size, &mut enc_ctx);
+        let fsz = frame_size as usize;
+        assert!(fsz > 2);
+        // Mirror single-channel payload twice to reuse the 2-channel spec decoder.
+        let ch_payload = &mono_out[2..fsz];
+        let mut stereo_frame = Vec::with_capacity(2 + 2 * ch_payload.len());
+        stereo_frame.extend_from_slice(&mono_out[..2]);
+        stereo_frame.extend_from_slice(ch_payload);
+        stereo_frame.extend_from_slice(ch_payload);
+        let dec = decode_frame(&stereo_frame, &params_ll).unwrap();
+        assert!(dec.all_lossless());
+        assert!(matches!(
+            dec.channels[0].kind,
+            ChannelKind::Lossless { lpc_mode, .. } if lpc_mode == expected_mode
+        ));
+        assert_eq!(dec.channels[0].pcm.as_deref().unwrap(), ch0_ref.as_slice());
+        if expected_mode == 1 {
+            let prev_ch = frame_ch(&pcm, n, offset - 1, 0);
+            let exp_prefix = expected_prefix(&prev_ch[n - m..]);
+            let block = dec.channels[0].block.as_deref().unwrap();
+            assert_eq!(block.len(), m + n);
+            assert_eq!(&block[..m], exp_prefix.as_slice());
+        }
+    }
+}

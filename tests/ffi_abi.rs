@@ -1,6 +1,6 @@
 mod common;
 
-use common::ref_decoder::{decode_packet, StreamParams};
+use common::ref_decoder::{decode_packet, ChannelKind, StreamParams};
 use common::signals::{frame_ch, sine_stereo, white_noise};
 use common::vectors::pack_pcm;
 use lhdcv5 as _;
@@ -2183,7 +2183,8 @@ fn ffi_set_bitrate_bps_midstream_fpp_switch_and_lossless_threshold() {
 
     // 6. Mid-packet lossless threshold crossing (500k -> 900k and 900k -> 600k with fpp == 2 on interval=10, MTU=2000)
     let gmix = HandleGuard::new();
-    let sine_mix = sine_stereo(4, 240, 16, 440.0, 880.0, 0.05);
+    // Use 0.01 amplitude so the 96-sample lpc_mode=1 TDAC transition fits inside 900 kbps (281 B/ch).
+    let sine_mix = sine_stereo(4, 240, 16, 440.0, 880.0, 0.01);
     let params_ll16 = StreamParams {
         sr: 48000,
         bps: 16,
@@ -2282,6 +2283,16 @@ fn ffi_set_bitrate_bps_midstream_fpp_switch_and_lossless_threshold() {
         assert_eq!(out_bytes, 1128);
         let dec_900 = decode_packet(&out[..out_bytes as usize], 2, &params_ll16).unwrap();
         assert!(dec_900.iter().all(|f| f.all_lossless()));
+        for ch in 0..2 {
+            assert!(matches!(
+                dec_900[0].channels[ch].kind,
+                ChannelKind::Lossless { lpc_mode: 1, .. }
+            ));
+            assert!(matches!(
+                dec_900[1].channels[ch].kind,
+                ChannelKind::Lossless { lpc_mode: 0, .. }
+            ));
+        }
 
         // Now queue 1 lossless frame at 900k, then drop mid-packet to 600k lossy
         assert_eq!(

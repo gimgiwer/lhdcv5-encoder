@@ -652,6 +652,14 @@ pub fn lhdc_enc_encode(
                 .copy_from_slice(&ctx.encoded_data_ch1.as_bytes()[0..copy_len]);
         }
         *output_frame_size = header_size + ch_num * copy_len as i32;
+        if let Some(ll) = ctx.lossless_enc.as_mut() {
+            let pixel_num = ctx.ebuffer.pixel_num as usize;
+            for ch in 0..ch_num as usize {
+                if let Some(ch_pcm) = input_buffer_top.get(pixel_num * ch..pixel_num * (ch + 1)) {
+                    let _ = ll.record_lossy_fallback(ch, ch_pcm);
+                }
+            }
+        }
         ctx.last_frame_ch_lossless = [false; 2];
         ctx.last_frame_is_raw = false;
         ctx.last_frame_raw_mismatch = false;
