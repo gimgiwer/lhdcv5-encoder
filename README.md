@@ -75,6 +75,13 @@ Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `
 - `lhdcv5BT_encode` writes into `p_out_buf[..out_buf_bytes]` and returns `LHDC_FRET_BUF_NOT_ENOUGH` (`-11`) if `out_buf_bytes` is too small without mutating queued input frames.
 - Lossy encoding (`src/lhdc_enc/perceptual.rs`) keeps stock Savitech decoder framing while replacing the AOSP heuristic curve with Bark-band masking (SFM tonality, ISO 226 ATH, temporal post-masking, transient boost), beam-search ADM envelope selection, exact `arith::Encoder` rate-control bisection, dynamic bandwidth cutoff below 320 kbps, and overflow-free 1-bit refinement.
 
+## Key improvements over stock AOSP
+
+- **Perceptual lossy engine (`src/lhdc_enc/perceptual.rs`)**: Replaces AOSP's coarse bit-allocation heuristic with physical-Hz Bark scaling, asymmetric spreading, ISO 226/Terhardt ATH, SFM tonality, temporal post-masking, transient boost, stack beam-search ADM (`beam_width = 16`), exact `arith::Encoder` rate-control bisection, dynamic bandwidth cutoff below 320 kbps, and overflow-free 1-bit refinement. Across 156 configs (`44.1/48/96 kHz`, `16/24-bit`, `160–1000 kbps`) vs AOSP baseline: mean `+4.96 dB` G_SNR, `+1.18 dB` SEG_SNR, `-1.38 dB` NMR (`+16.52 dB` G_SNR on `48 kHz` 800–1000 kbps; `+7.84 dB` SEG_SNR / `-10.16 dB` NMR on `96 kHz / 24-bit`; up to `+35 dB` over Savitech's ARM64 binary on full-scale white noise). Peak release encode time stays at `328.64 µs` per 5 ms frame (`96 kHz / 24-bit / 1000 kbps`).
+- **Continuous bitrate control (`lhdcv5BT_set_bitrate_bps`)**: Removes AOSP's fixed 500 → 900 kbps table gap (`600/700/800 kbps` and arbitrary bps targets work directly) and drives continuous Opus-style AIMD scaling in PipeWire with packet-boundary deferral (`input_cbuf.is_empty()`).
+- **Compressed `LLESS` + `LLESS_RAW` + TDAC recovery**: Implements Savitech's compressed LPC/Rice/range-coder lossless frames, uncompressed `LLESS_RAW` fallback, 13-bit v2 headers up to `6.4 Mbps`, `AbrVbrState` hybrid switching, and `lpc_mode = 1` TDAC crossfades across `lossy -> lossless` transitions.
+- **Panic-free C ABI**: Validates aligned pointers and buffer bounds (`LHDC_FRET_BUF_NOT_ENOUGH = -11` without mutating queued frames) while keeping drop-in PipeWire compatibility (`HAVE_LHDCV5_LOSSLESS` / `HAVE_LHDCV5_BITRATE_BPS`).
+
 ## Verification
 
 Run formatting, lints, unit tests, and integration tests:
@@ -84,6 +91,11 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --release
 ```
+
+### Verification scope and hardware status
+
+- **Lossy & hybrid fallback (verified against third-party decoders and live hardware)**: Decoded cleanly with zero errors across 141 combinations (`44.1/48/96 kHz`, `16/24-bit`, `160–1000 kbps` + ABR) via `WillyBilly06/LHDC-V5-Decoder`, verified under Cortex-M33 Unicorn emulation against Savitech's firmware decoder `ovl[8]` (`BES-LHDC-5.2.0_231221_115112`, including `LHDCAUTH`), and tested live over A2DP on `realme Buds Air 8 Pro` (`S24LE 2ch 48000 Hz`, `pw-top ERR = 0`).
+- **Lossless (`LLESS` / `LLESS_RAW`, not tested on physical hardware)**: Live lossless hardware playback has not been tested on a lossless-capable sink (`realme Buds Air 8 Pro` FW `1.1.0.90` ships a lossy-only `ovl[8]` core alongside a `679 B` `L2CAP MTU` cap and `24-bit` `syspool` OOM). Bitstream syntax, frame sizes, TDAC overlaps, hybrid fallbacks, and roundtrip output match Savitech's ARM64 lossless encoder oracle vectors (`36/36`) and decode bit-exact (`max_abs_err = 0`) through the independent Rust and Python spec decoders.
 
 Run standalone vector verification (no ARM64 emulator required):
 
