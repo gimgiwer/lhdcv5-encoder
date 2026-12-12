@@ -404,21 +404,7 @@ fn lhdcv5_encoder_cal_frame_size_and_frames_in_packet(handle: &mut Parameters) -
     };
     handle.frame_per_packet = frames_per_tick.wrapping_div(packet_per_tick).max(1);
     let max_mtu_limit: u32 = handle.host_mtu_size;
-    let effective_frame_bytes = if handle.lhdc_enc.lossless_on && handle.lhdc_enc.lossless_raw {
-        let raw_ch = handle
-            .lhdc_enc
-            .lossless_enc
-            .as_ref()
-            .map_or(0, |e| e.raw_channel_bytes());
-        let raw_frame = if raw_ch > 0 { 2 + 2 * raw_ch as u32 } else { 0 };
-        if raw_frame > 0 && raw_frame <= max_mtu_limit {
-            max_output_bytes_per_frame.max(raw_frame as f32)
-        } else {
-            max_output_bytes_per_frame
-        }
-    } else {
-        max_output_bytes_per_frame
-    };
+    let effective_frame_bytes = handle.max_frame_bytes() as f32;
     while handle.frame_per_packet > 1
         && effective_frame_bytes * handle.frame_per_packet as f32 > max_mtu_limit as f32
     {
@@ -497,7 +483,6 @@ impl Parameters {
     ) -> Result<()> {
         let ch_num: u32 = 2;
         let mut samples_per_frame: i32 = 0;
-        let mut encoded_frame_size: i32 = 0;
         let mut tmp_bitrate_inx: u32 = 0;
         if self.version != LHDC_ENC_IN_VERSION_1 {
             error!("Invalid version ({})!", self.version);
@@ -637,17 +622,7 @@ impl Parameters {
             error!("Invalid frame duration ({})!", self.frame_duration);
             return Err(Error::CodecNotReady);
         }
-        lhdc_enc_get_encoded_frame_size(&mut encoded_frame_size, &mut self.lhdc_enc);
-        self.encoded_frame_size = encoded_frame_size as _;
-        self.actual_bitrate = self
-            .encoded_frame_size
-            .wrapping_mul(8)
-            .wrapping_mul(LHDC_ENC_IN_FRAME_1S)
-            .wrapping_div(self.frame_duration);
-        if self.sample_rate == LHDC_ENC_IN_SR_44100HZ {
-            self.actual_bitrate = (self.actual_bitrate as f32 * 0.91875f64 as f32) as u32;
-        }
-        self.update_frame_info = false;
+        self.refresh_frame_size()?;
         lhdcv5_encoder_cal_frame_size_and_frames_in_packet(self);
         info!("Init Encoder: [sampleRate={} bit_per_sample={} bitrate={} samples_per_frame={} mtu={} encoded_frame_size={} encode_interval={} frame_duration={} frame_per_packet={} max_frame_per_interval={}",
             self.sample_rate,
@@ -661,6 +636,45 @@ impl Parameters {
             self.frame_per_packet,
             self.max_frame_per_interval,
         );
+        Ok(())
+    }
+
+    fn max_frame_bytes(&self) -> usize {
+        let enc = &self.lhdc_enc;
+        let normal = self.encoded_frame_size as usize;
+        if enc.lossless_on && enc.lossless_raw {
+            if let Some(ll) = &enc.lossless_enc {
+                let raw = 2 + 2 * ll.raw_channel_bytes();
+                if raw <= self.host_mtu_size as usize {
+                    return normal.max(raw);
+                }
+            }
+        }
+        normal
+    }
+
+    fn refresh_frame_size(&mut self) -> Result<()> {
+        // Reserve the header and give both channels equal payloads.
+        let limit = ((self.host_mtu_size - 2) / 2) as i32;
+        let enc = &mut self.lhdc_enc;
+        if enc.hdr_s.enc_frm_len_provided > limit {
+            if lhdc_enc_lossy_frame_length_program(limit, &mut enc.ebuffer) < 0 {
+                return Err(Error::CodecNotReady);
+            }
+            enc.hdr_s.enc_frm_len_provided = limit;
+        }
+        let mut encoded_frame_size = 0;
+        lhdc_enc_get_encoded_frame_size(&mut encoded_frame_size, &mut self.lhdc_enc);
+        self.encoded_frame_size = encoded_frame_size as _;
+        self.actual_bitrate = self
+            .encoded_frame_size
+            .wrapping_mul(8)
+            .wrapping_mul(LHDC_ENC_IN_FRAME_1S)
+            .wrapping_div(self.frame_duration);
+        if self.sample_rate == LHDC_ENC_IN_SR_44100HZ {
+            self.actual_bitrate = (self.actual_bitrate as f32 * 0.91875f64 as f32) as u32;
+        }
+        self.update_frame_info = false;
         Ok(())
     }
 
@@ -689,6 +703,9 @@ impl Parameters {
     }
 
     pub fn set_lossless_enable(&mut self, enabled: bool) -> Result<()> {
+        if self.abr.is_lless_enabled == u32::from(enabled) {
+            return Ok(());
+        }
         self.abr.is_lless_enabled = if enabled { 1 } else { 0 };
         let capable = is_lossless_supported(self.sample_rate, self.bits_per_sample);
         let active = enabled && capable;
@@ -743,8 +760,14 @@ impl Parameters {
         if !(LHDC_ENC_IN_MTU_MIN..=LHDC_ENC_IN_MTU_MAX).contains(&mtu) {
             return Err(Error::InvalidInputParam);
         }
+        if !self.input_cbuf.is_empty()
+            && self.input_cbuf.len() + self.max_frame_bytes() > mtu as usize
+        {
+            return Err(Error::CodecNotReady);
+        }
         self.host_mtu_size = mtu;
         self.lhdc_enc.host_mtu = mtu;
+        self.update_frame_info = true;
         if lhdcv5_encoder_cal_frame_size_and_frames_in_packet(self) != LHDC_ENC_IN_FRET_SUCCESS {
             return Err(Error::CodecNotReady);
         }
@@ -935,7 +958,7 @@ pub fn lhdcv5_encoder_encode(
     let ch_num: u32 = 2;
     let mut out_frames_cnt: u32 = 0;
     let mut encoded_bytes: i32 = 0;
-    let mut encoded_frame_size: i32 = 0;
+
     *out_frames = 0;
     *written_bytes = 0;
     if lhdc.version != LHDC_ENC_IN_VERSION_1 {
@@ -990,23 +1013,9 @@ pub fn lhdcv5_encoder_encode(
             recalc_fpp = true;
         }
         if lhdc.update_frame_info {
-            lhdc.update_frame_info = false;
-            debug!("LossyOnly - predict: empty buffer!");
             lhdc_enc_set_bitrate(lhdc.target_bitrate_bps as libc::c_int, &mut lhdc.lhdc_enc)?;
-            lhdc_enc_get_encoded_frame_size(&mut encoded_frame_size, &mut lhdc.lhdc_enc);
-            lhdc.encoded_frame_size = encoded_frame_size as u32;
-            lhdc.actual_bitrate = (lhdc.encoded_frame_size)
-                .wrapping_mul(8)
-                .wrapping_mul(LHDC_ENC_IN_FRAME_1S)
-                .wrapping_div(lhdc.frame_duration);
-            if lhdc.sample_rate == LHDC_ENC_IN_SR_44100HZ {
-                lhdc.actual_bitrate = (lhdc.actual_bitrate as f32 * 0.91875f64 as f32) as u32;
-            }
+            lhdc.refresh_frame_size()?;
             recalc_fpp = true;
-            debug!(
-                "Update bitrate:({} bps / {} kbps) frame size:({}) mtu:({})",
-                lhdc.target_bitrate_bps, lhdc.last_bitrate, encoded_frame_size, lhdc.host_mtu_size,
-            );
         }
         if recalc_fpp
             && lhdcv5_encoder_cal_frame_size_and_frames_in_packet(&mut *lhdc)
@@ -1015,13 +1024,19 @@ pub fn lhdcv5_encoder_encode(
             return Err(Error::CodecNotReady);
         }
     }
+    // A retry must see the same MDCT overlap, masking and predictor history.
+    let max_frame = lhdc.max_frame_bytes();
     let cbuf = &mut lhdc.input_cbuf;
+    let will_flush = cbuf.item_count() + 1 >= lhdc.frame_per_packet as usize;
+    if cbuf.empty_len() < max_frame || (will_flush && out.len() < cbuf.len() + max_frame) {
+        return Err(Error::BufTooSmall);
+    }
     let frame_per_packet = lhdc.max_frame_per_packet;
     if frame_per_packet == 0 || frame_per_packet > lhdc.max_frame_per_interval {
         error!("Invalid number of frames per packet ({frame_per_packet})!");
         return Err(Error::CodecNotReady);
     }
-    encoded_frame_size = lhdc.encoded_frame_size as i32;
+    let encoded_frame_size = lhdc.encoded_frame_size as i32;
     if encoded_frame_size <= 0 || encoded_frame_size > LHDC_ENC_IN_MTU_MAX as i32 {
         error!("Invalid encoded frames bytes ({})!", encoded_frame_size);
         return Err(Error::CodecNotReady);
@@ -1066,11 +1081,6 @@ pub fn lhdcv5_encoder_encode(
         lhdc.frame_per_packet,
     );
     let enc_slice = &out_tmp[..encoded_bytes as usize];
-    let next_total = cbuf.len() + enc_slice.len();
-    let will_flush = cbuf.item_count() + 1 >= lhdc.frame_per_packet as usize;
-    if cbuf.empty_len() < enc_slice.len() || (will_flush && out.len() < next_total) {
-        return Err(Error::BufTooSmall);
-    }
     let item_cnt = cbuf.put(enc_slice).ok_or(Error::BufTooSmall)?;
     if item_cnt as u32 >= lhdc.frame_per_packet {
         out_frames_cnt = item_cnt as u32;

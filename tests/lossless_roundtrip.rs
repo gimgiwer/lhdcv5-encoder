@@ -931,3 +931,89 @@ fn context_reinit_resets_overlap_and_mono_lossy_to_lossless_records_ch0() {
         }
     }
 }
+
+fn packet_context(index: u32, mtu: u32, lossless: bool) -> Context {
+    let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+    ctx.init_encoder_ex(
+        48000,
+        16,
+        index,
+        LHDC_FRAME_5MS,
+        mtu,
+        LHDC_ENC_INTERVAL_20MS,
+        lossless,
+    )
+    .unwrap();
+    ctx
+}
+
+fn packet(ctx: &mut Context, capacity: usize) -> lhdcv5::lhdc_api::Result<Vec<u8>> {
+    let pcm = pack_pcm(&sine_stereo(1, 240, 16, 440.0, 880.0, 0.3), 16);
+    let mut out = vec![0; capacity];
+    let (mut bytes, mut frames) = (0, 0);
+    ctx.enc_process(&pcm, &mut out, &mut bytes, &mut frames)?;
+    out.truncate(bytes as usize);
+    Ok(out)
+}
+
+#[test]
+fn packet_mtu_caps_one_frame_and_restores_target() {
+    let mut ctx = packet_context(7, 401, false);
+    let first = packet(&mut ctx, 1000).unwrap();
+    assert_eq!(first.len(), 400);
+    assert_eq!(u16::from_le_bytes([first[0], first[1]]) & 1023, 199);
+    ctx.set_current_mtu(1000).unwrap();
+    assert_eq!(packet(&mut ctx, 1000).unwrap().len(), 564);
+    ctx.set_current_mtu(400).unwrap();
+    ctx.set_bitrate_bps(1_000_000).unwrap();
+    assert_eq!(packet(&mut ctx, 400).unwrap().len(), 400);
+}
+
+#[test]
+fn packet_mtu_rejects_shrink_that_strands_buffered_audio() {
+    let mut ctx = packet_context(5, 1000, false);
+    assert!(packet(&mut ctx, 1000).unwrap().is_empty());
+    assert!(ctx.set_current_mtu(400).is_err());
+    assert!(packet(&mut ctx, 1000).unwrap().is_empty());
+    assert_eq!(packet(&mut ctx, 1000).unwrap().len(), 756);
+    ctx.set_current_mtu(400).unwrap();
+    assert_eq!(packet(&mut ctx, 400).unwrap().len(), 252);
+}
+
+#[test]
+fn packet_retry_preserves_lossy_overlap_and_masking() {
+    let mut ctx = packet_context(7, 1000, false);
+    let mut control = packet_context(7, 1000, false);
+    assert!(packet(&mut ctx, 563).is_err());
+    for _ in 0..3 {
+        assert_eq!(
+            packet(&mut ctx, 564).unwrap(),
+            packet(&mut control, 564).unwrap()
+        );
+    }
+}
+
+#[test]
+fn packet_repeated_lossless_setting_keeps_exact_target() {
+    let mut ctx = packet_context(7, 1000, true);
+    ctx.set_bitrate_bps(750_000).unwrap();
+    ctx.set_lossless_enable(true).unwrap();
+    assert_eq!(ctx.last_bitrate(), 750);
+    assert_eq!(ctx.lossless_status(), 0);
+}
+
+#[test]
+fn packet_raw_reserves_fallback_space_before_encoding() {
+    let mut ctx = packet_context(7, 1000, true);
+    ctx.set_lossless_raw_enable(true).unwrap();
+    let mut out = [0; 962];
+    let (mut bytes, mut frames) = (0, 0);
+    let pcm = [0; 960];
+    assert!(ctx
+        .enc_process(&pcm, &mut out[..961], &mut bytes, &mut frames)
+        .is_err());
+    assert_eq!((bytes, frames), (0, 0));
+    ctx.enc_process(&pcm, &mut out, &mut bytes, &mut frames)
+        .unwrap();
+    assert_eq!((bytes, frames), (564, 1));
+}
