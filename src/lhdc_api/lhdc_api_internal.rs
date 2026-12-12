@@ -509,6 +509,12 @@ impl Parameters {
     }
 
     pub(super) fn auto_ceiling(&self) -> u32 {
+        self.ceiling_for_bytes(u64::from(self.host_mtu_size))
+            .unwrap_or(self.min_bitrate_inx)
+    }
+
+    fn ceiling_for_bytes(&self, budget: u64) -> Option<u32> {
+        let limit = budget.min(u64::from(self.host_mtu_size));
         // The link must fit the whole nominal frame, even when compression fails.
         (self.min_bitrate_inx..=self.max_bitrate_inx)
             .rev()
@@ -520,9 +526,8 @@ impl Parameters {
                     self.frame_duration as i32,
                     bps as i32,
                 );
-                2 + 2 * bytes <= self.host_mtu_size as i32
+                (2 + 2 * bytes) as u64 <= limit
             })
-            .unwrap_or(self.min_bitrate_inx)
     }
 
     fn max_frame_bytes(&self) -> usize {
@@ -998,7 +1003,32 @@ pub fn lhdcv5_encoder_vbr_plus_process(lhdc: &mut Parameters) -> Result<()> {
     Ok(())
 }
 
-fn abr_step_lossy(lhdc: &mut Parameters, queue_len: u32) -> Result<()> {
+pub(super) fn adjust_with_capacity(
+    lhdc: &mut Parameters,
+    queue_len: u32,
+    capacity_bps: u32,
+) -> Result<()> {
+    if lhdc.quality_status != LHDC_ENC_IN_QUALITY_AUTO
+        || lhdc.abr.is_lless_enabled != 0
+        || lhdc.sample_rate == 0
+        || lhdc.samples_per_frame == 0
+    {
+        return Err(Error::InvalidInputParam);
+    }
+    // Reserve half the measured payload capacity, including the LHDC frame header.
+    let budget = u64::from(capacity_bps) * u64::from(lhdc.samples_per_frame)
+        / (16 * u64::from(lhdc.sample_rate));
+    let ceiling = lhdc
+        .ceiling_for_bytes(budget)
+        .ok_or(Error::InvalidInputParam)?;
+    if lhdc.target_bitrate_bps > lhdc.bitrate_table[ceiling as usize] * 1000 {
+        lhdcv5_encoder_set_target_bitrate_inx(lhdc, ceiling)?;
+        lhdc.abr.reset_abr_counters();
+    }
+    abr_step_lossy(lhdc, queue_len, ceiling)
+}
+
+fn abr_step_lossy(lhdc: &mut Parameters, queue_len: u32, ceiling: u32) -> Result<()> {
     let table = lhdc.abr.abr_table;
     let current = lhdcv5_encoder_get_bitrate_inx(lhdc.last_bitrate, lhdc.bitrate_table)?;
     if lhdc.abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
@@ -1013,7 +1043,7 @@ fn abr_step_lossy(lhdc: &mut Parameters, queue_len: u32) -> Result<()> {
                     .partition_point(|&rate| rate < current)
                     .saturating_sub(1)
             };
-            let target = table[stage].clamp(lhdc.min_bitrate_inx, lhdc.auto_ceiling());
+            let target = table[stage].clamp(lhdc.min_bitrate_inx, ceiling);
             if target < current {
                 lhdcv5_encoder_set_target_bitrate_inx(lhdc, target)?;
             }
@@ -1028,7 +1058,6 @@ fn abr_step_lossy(lhdc: &mut Parameters, queue_len: u32) -> Result<()> {
         ABR_UP_RATE_TIME_CNT
     };
     if queue_len == 0 && lhdc.abr.up_bitrate_cnt >= recovery {
-        let ceiling = lhdc.auto_ceiling();
         let promote = lhdc.lhdc_enc.lossless_enable
             && matches!(lhdc.sample_rate, 48000 | 96000)
             && current >= LHDC_ENC_IN_QUALITY_LOW
@@ -1065,7 +1094,7 @@ pub fn lhdcv5_encoder_adjust_bitrate(lhdc: &mut Parameters, queue_len: u32) -> R
     }
 
     if lhdc.abr.is_lless_enabled != 1 || lhdc.abr.is_lless_on != 1 {
-        return abr_step_lossy(lhdc, queue_len);
+        return abr_step_lossy(lhdc, queue_len, lhdc.auto_ceiling());
     }
 
     if lhdc.abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {

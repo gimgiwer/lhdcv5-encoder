@@ -649,6 +649,22 @@ pub unsafe extern "C" fn lhdcv5BT_adjust_bitrate(
 
 /// # Safety
 ///
+/// `handle` must be a valid handle returned by `lhdcv5BT_get_handle`.
+#[no_mangle]
+pub unsafe extern "C" fn lhdcv5BT_adjust_bitrate_with_capacity(
+    handle: HANDLE_LHDC_BT,
+    queue_len: u32,
+    capacity_bps: u32,
+) -> STATUS_LHDC_BT {
+    let cb = match unsafe { ctx_mut(handle) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    to_lhdc_fret(cb.adjust_bitrate_with_capacity(queue_len, capacity_bps))
+}
+
+/// # Safety
+///
 /// `handle` must be valid; `bitrate_inx` must be a valid writable pointer.
 #[no_mangle]
 pub unsafe extern "C" fn lhdcv5BT_get_bitrate_inx(

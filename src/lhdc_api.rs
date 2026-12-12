@@ -313,6 +313,20 @@ impl Context {
         Ok(())
     }
 
+    /// Call on every lossy AUTO tick with estimated sustainable payload throughput.
+    /// The half-capacity limit applies from the next packet. Infeasible budgets leave the rate unchanged.
+    pub fn adjust_bitrate_with_capacity(
+        &mut self,
+        queue_len: u32,
+        capacity_bps: u32,
+    ) -> Result<()> {
+        if self.enc_type != 1 {
+            return Err(Error::InvalidCodec);
+        }
+        adjust_with_capacity(&mut self.enc, queue_len, capacity_bps)?;
+        Ok(())
+    }
+
     pub fn adjust_bitrate(&mut self, queue_len: u32) -> Result<()> {
         if self.enc_type != 1 {
             return Err(Error::InvalidCodec);

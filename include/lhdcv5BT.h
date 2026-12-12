@@ -194,6 +194,12 @@ int32_t lhdcv5BT_set_max_bitrate(HANDLE_LHDC_BT handle, uint32_t max_bitrate_inx
 
 int32_t lhdcv5BT_set_min_bitrate(HANDLE_LHDC_BT handle, uint32_t min_bitrate_inx);
 
+/* Use on every lossy AUTO tick. Half the estimated payload capacity is
+ * available from the next packet. Budgets below the minimum return an error
+ * without changing the rate. */
+int32_t lhdcv5BT_adjust_bitrate_with_capacity(HANDLE_LHDC_BT handle,
+                                              uint32_t queueLen,
+                                              uint32_t capacity_bps);
 int32_t lhdcv5BT_adjust_bitrate(HANDLE_LHDC_BT handle, uint32_t queueLen);
 
 int32_t lhdcv5BT_get_bitrate_inx(HANDLE_LHDC_BT handle, uint32_t bitrate, uint32_t *bitrate_inx);

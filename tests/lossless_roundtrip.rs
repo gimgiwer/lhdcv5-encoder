@@ -1118,3 +1118,46 @@ fn raw_fallback_respects_auto_mtu_ceiling() {
     assert_eq!((bytes, frames), (626, 1));
     assert_eq!(ctx.last_bitrate(), 1000);
 }
+
+#[test]
+fn capacity_limits_new_frames_and_recovers_gradually() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+    let tick = Context::adjust_bitrate_with_capacity;
+    tick(&mut ctx, 0, 806_400).unwrap();
+    assert_eq!(ctx.last_bitrate(), 400);
+    tick(&mut ctx, 0, 806_399).unwrap();
+    assert_eq!(ctx.last_bitrate(), 320);
+    for _ in 0..610 {
+        tick(&mut ctx, 0, 800_000).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 320);
+    assert!(tick(&mut ctx, 0, 1).is_err());
+    assert_eq!(ctx.last_bitrate(), 320);
+    for _ in 0..610 {
+        tick(&mut ctx, 0, 1_100_000).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 500);
+    for _ in 0..5 {
+        tick(&mut ctx, 12, u32::MAX).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 160);
+    assert!(tick(
+        &mut packet_context(LHDC_QUALITY_AUTO, 665, true),
+        0,
+        u32::MAX
+    )
+    .is_err());
+    assert!(tick(&mut packet_context(5, 665, false), 0, u32::MAX).is_err());
+}
+
+#[test]
+fn capacity_change_preserves_partial_packet() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+    ctx.adjust_bitrate_with_capacity(0, 806_400).unwrap();
+    assert!(packet(&mut ctx, 665).unwrap().is_empty());
+    ctx.adjust_bitrate_with_capacity(0, 800_000).unwrap();
+    assert_eq!(packet(&mut ctx, 665).unwrap().len(), 504);
+    assert!(packet(&mut ctx, 665).unwrap().is_empty());
+    assert!(packet(&mut ctx, 665).unwrap().is_empty());
+    assert_eq!(packet(&mut ctx, 665).unwrap().len(), 606);
+}
