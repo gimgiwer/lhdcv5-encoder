@@ -1123,18 +1123,18 @@ fn raw_fallback_respects_auto_mtu_ceiling() {
 fn capacity_limits_new_frames_and_recovers_gradually() {
     let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
     let tick = Context::adjust_bitrate_with_capacity;
-    tick(&mut ctx, 0, 806_400).unwrap();
+    tick(&mut ctx, 0, 403_200).unwrap();
     assert_eq!(ctx.last_bitrate(), 400);
-    tick(&mut ctx, 0, 806_399).unwrap();
+    tick(&mut ctx, 0, 403_199).unwrap();
     assert_eq!(ctx.last_bitrate(), 320);
     for _ in 0..610 {
-        tick(&mut ctx, 0, 800_000).unwrap();
+        tick(&mut ctx, 0, 400_000).unwrap();
     }
     assert_eq!(ctx.last_bitrate(), 320);
     assert!(tick(&mut ctx, 0, 1).is_err());
     assert_eq!(ctx.last_bitrate(), 320);
     for _ in 0..610 {
-        tick(&mut ctx, 0, 1_100_000).unwrap();
+        tick(&mut ctx, 0, 550_000).unwrap();
     }
     assert_eq!(ctx.last_bitrate(), 500);
     for _ in 0..5 {
@@ -1153,11 +1153,52 @@ fn capacity_limits_new_frames_and_recovers_gradually() {
 #[test]
 fn capacity_change_preserves_partial_packet() {
     let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
-    ctx.adjust_bitrate_with_capacity(0, 806_400).unwrap();
+    ctx.adjust_bitrate_with_capacity(0, 403_200).unwrap();
     assert!(packet(&mut ctx, 665).unwrap().is_empty());
-    ctx.adjust_bitrate_with_capacity(0, 800_000).unwrap();
+    ctx.adjust_bitrate_with_capacity(0, 400_000).unwrap();
     assert_eq!(packet(&mut ctx, 665).unwrap().len(), 504);
     assert!(packet(&mut ctx, 665).unwrap().is_empty());
     assert!(packet(&mut ctx, 665).unwrap().is_empty());
     assert_eq!(packet(&mut ctx, 665).unwrap().len(), 606);
+}
+
+#[test]
+fn capacity_reaches_the_highest_negotiated_tier() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+    for _ in 0..1200 {
+        ctx.adjust_bitrate_with_capacity(0, 1_100_000).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 1000);
+    assert_eq!(packet(&mut ctx, 665).unwrap().len(), 626);
+    ctx.adjust_bitrate_with_capacity(0, 1_001_599).unwrap();
+    assert_eq!(ctx.last_bitrate(), 900);
+    assert_eq!(packet(&mut ctx, 665).unwrap().len(), 564);
+    ctx.set_max_bitrate_inx(6).unwrap();
+    for _ in 0..610 {
+        ctx.adjust_bitrate_with_capacity(0, u32::MAX).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 500);
+}
+
+#[test]
+fn capacity_recovers_below_the_queue_only_floor() {
+    for rate in [96000, 192000] {
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(
+            rate,
+            16,
+            LHDC_QUALITY_AUTO,
+            LHDC_FRAME_5MS,
+            665,
+            LHDC_ENC_INTERVAL_20MS,
+            false,
+        )
+        .unwrap();
+        ctx.adjust_bitrate_with_capacity(0, 100_000).unwrap();
+        assert_eq!(ctx.last_bitrate(), 64);
+        for _ in 0..610 {
+            ctx.adjust_bitrate_with_capacity(0, 200_000).unwrap();
+        }
+        assert_eq!(ctx.last_bitrate(), 192);
+    }
 }

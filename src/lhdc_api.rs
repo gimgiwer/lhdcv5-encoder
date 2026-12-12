@@ -314,7 +314,8 @@ impl Context {
     }
 
     /// Call on every lossy AUTO tick with estimated sustainable payload throughput.
-    /// The half-capacity limit applies from the next packet. Infeasible budgets leave the rate unchanged.
+    /// Supply the full LHDC budget after transport overhead and any desired margin.
+    /// Changes apply from the next packet. Infeasible budgets leave the rate unchanged.
     pub fn adjust_bitrate_with_capacity(
         &mut self,
         queue_len: u32,

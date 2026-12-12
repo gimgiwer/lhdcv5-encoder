@@ -1015,9 +1015,9 @@ pub(super) fn adjust_with_capacity(
     {
         return Err(Error::InvalidInputParam);
     }
-    // Reserve half the measured payload capacity, including the LHDC frame header.
+    // The transport supplies the usable budget after reserving its own overhead.
     let budget = u64::from(capacity_bps) * u64::from(lhdc.samples_per_frame)
-        / (16 * u64::from(lhdc.sample_rate));
+        / (8 * u64::from(lhdc.sample_rate));
     let ceiling = lhdc
         .ceiling_for_bytes(budget)
         .ok_or(Error::InvalidInputParam)?;
@@ -1025,11 +1025,17 @@ pub(super) fn adjust_with_capacity(
         lhdcv5_encoder_set_target_bitrate_inx(lhdc, ceiling)?;
         lhdc.abr.reset_abr_counters();
     }
-    abr_step_lossy(lhdc, queue_len, ceiling)
+    // Explicit transport feedback permits probing beyond the queue-only ladder.
+    const RATES: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    abr_step_lossy(lhdc, queue_len, ceiling, RATES)
 }
 
-fn abr_step_lossy(lhdc: &mut Parameters, queue_len: u32, ceiling: u32) -> Result<()> {
-    let table = lhdc.abr.abr_table;
+fn abr_step_lossy(
+    lhdc: &mut Parameters,
+    queue_len: u32,
+    ceiling: u32,
+    table: &[u32],
+) -> Result<()> {
     let current = lhdcv5_encoder_get_bitrate_inx(lhdc.last_bitrate, lhdc.bitrate_table)?;
     if lhdc.abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
         let avg_q = lhdc.abr.dn_bitrate_sum / lhdc.abr.dn_bitrate_cnt;
@@ -1047,7 +1053,7 @@ fn abr_step_lossy(lhdc: &mut Parameters, queue_len: u32, ceiling: u32) -> Result
             if target < current {
                 lhdcv5_encoder_set_target_bitrate_inx(lhdc, target)?;
             }
-            lhdc.abr.abr_table_index = stage;
+            lhdc.abr.abr_table_index = stage.min(lhdc.abr.abr_table.len() - 1);
             lhdc.abr.reset_abr_counters();
         }
     }
@@ -1073,7 +1079,7 @@ fn abr_step_lossy(lhdc: &mut Parameters, queue_len: u32, ceiling: u32) -> Result
             .position(|&rate| rate > current && rate <= ceiling)
         {
             lhdcv5_encoder_set_target_bitrate_inx(lhdc, table[stage])?;
-            lhdc.abr.abr_table_index = stage;
+            lhdc.abr.abr_table_index = stage.min(lhdc.abr.abr_table.len() - 1);
         }
         lhdc.abr.reset_abr_counters();
     }
@@ -1094,7 +1100,7 @@ pub fn lhdcv5_encoder_adjust_bitrate(lhdc: &mut Parameters, queue_len: u32) -> R
     }
 
     if lhdc.abr.is_lless_enabled != 1 || lhdc.abr.is_lless_on != 1 {
-        return abr_step_lossy(lhdc, queue_len, lhdc.auto_ceiling());
+        return abr_step_lossy(lhdc, queue_len, lhdc.auto_ceiling(), lhdc.abr.abr_table);
     }
 
     if lhdc.abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
