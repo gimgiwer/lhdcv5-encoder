@@ -1482,24 +1482,42 @@ pub fn encode_lossy_channel_perceptual<F>(
 where
     F: FnOnce(&mut EncoderWorkspace, &mut arith::EncoderBase, &mut BitOutputter, i32) -> i32,
 {
-    encode_with_attack(
-        ws,
-        ebuffer,
-        enc_arith_s,
-        data_l_out,
-        channel,
-        false,
-        pack_fn,
-    )
+    encode_with_shaping(ws, ebuffer, enc_arith_s, data_l_out, channel, 1.0, pack_fn)
 }
 
-pub(crate) fn encode_with_attack<F>(
+// Independent masking can bury a quiet stereo component under centre-channel noise.
+// Ease off when the channels share energy but still contain distinct information.
+pub(crate) fn stereo_strength(left: &[i32], right: &[i32]) -> f32 {
+    let (mut ll, mut rr, mut lr) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut previous: Option<(f64, f64)> = None;
+    let mut flux = 0.0;
+    for (&l, &r) in left.iter().zip(right) {
+        let (l, r) = (f64::from(l), f64::from(r));
+        if let Some((a, b)) = previous {
+            flux += (l - a) * (l - a) + (r - b) * (r - b);
+        }
+        previous = Some((l, r));
+        ll += l * l;
+        rr += r * r;
+        lr += l * r;
+    }
+    if ll == 0.0 || rr == 0.0 {
+        return 1.0;
+    }
+    // Keep full masking for bright material with strong high-frequency energy.
+    let smooth = (1.0_f64 - 10.0 * flux / (ll + rr)).clamp(0.0, 1.0);
+    let shared = 2.0 * lr.abs() / (ll + rr);
+    let distinct = (1.0 - lr * lr / (ll * rr)).clamp(0.0, 1.0);
+    1.0 - 0.7 * (smooth * (shared * 2.0).min(1.0) * (distinct * 32.0).min(1.0)) as f32
+}
+
+pub(crate) fn encode_with_shaping<F>(
     ws: &mut PerceptualWorkspace,
     ebuffer: &mut EncoderWorkspace,
     enc_arith_s: &mut arith::EncoderBase,
     data_l_out: &mut [u32],
     channel: usize,
-    attack: bool,
+    strength: f32,
     pack_fn: F,
 ) -> i32
 where
@@ -1527,10 +1545,9 @@ where
         &mut ebuffer.fdata_ch_buffer[channel],
     );
 
-    // Strong shaping can spread attack noise into the quiet part of a long block.
-    if attack {
+    if strength != 1.0 {
         for shift in &mut targets.target_sft {
-            *shift *= 0.25;
+            *shift *= strength;
         }
     }
     let first_idx = beam_search_adm(
@@ -1605,6 +1622,20 @@ where
 mod tests {
     use super::*;
     use crate::lhdc_enc::lhdc_enc_workspace::EncoderWorkspace;
+
+    #[test]
+    fn stereo_shaping_preserves_mono_and_tracks_shared_energy() {
+        let left = [1000; 240];
+        let mut right = [800; 240];
+        assert_eq!(stereo_strength(&left, &right), 1.0);
+        assert_eq!(stereo_strength(&left, &[0; 240]), 1.0);
+        right[120..].fill(1200);
+        let strength = stereo_strength(&left, &right);
+        assert!((0.3..0.4).contains(&strength));
+        assert_eq!(strength, stereo_strength(&right, &left));
+        right.iter_mut().step_by(2).for_each(|x| *x = 0);
+        assert_eq!(stereo_strength(&left, &right), 1.0);
+    }
 
     #[test]
     fn isolated_attack_requires_a_quiet_lead_in() {

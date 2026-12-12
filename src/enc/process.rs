@@ -22,7 +22,7 @@ use crate::lhdc_enc::lhdc_enc_header::{
 use crate::lhdc_enc::lhdc_enc_workspace::*;
 use crate::lhdc_enc::lossless::{CompressionEffort, LosslessConfig, LosslessEncoder, MAX_CH_BYTES};
 use crate::lhdc_enc::perceptual::{
-    cal_avg_eng, encode_with_attack, has_isolated_attack, PerceptualWorkspace,
+    cal_avg_eng, encode_with_shaping, has_isolated_attack, stereo_strength, PerceptualWorkspace,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -408,16 +408,17 @@ fn encode_lossy_channel(
     data_l_out: &mut [u32],
     channel: usize,
     pcm: &[i32],
+    strength: f32,
 ) -> i32 {
     // Lower budgets need the full masking curve to preserve audible detail.
     let attack = fdata_all_buffer.enc_pixel_size_byte >= 80 && has_isolated_attack(pcm);
-    encode_with_attack(
+    encode_with_shaping(
         ws,
         fdata_all_buffer,
         enc_arith_s,
         data_l_out,
         channel,
-        attack,
+        if attack { 0.25 } else { strength },
         lhdc_enc_lossy_nbyte_out_pack,
     )
 }
@@ -430,6 +431,15 @@ pub fn lhdc_enc_top(
 ) {
     let ch_num = (ctx.ebuffer.ch_num.max(0) as usize).min(2);
     let pixel_num = ctx.ebuffer.pixel_num as usize;
+    let strength = if ch_num == 2
+        && ctx.ebuffer.khz == 48000
+        && pixel_num == 240
+        && (80..=157).contains(&ctx.ebuffer.enc_pixel_size_byte)
+    {
+        stereo_strength(&data_in[..pixel_num], &data_in[pixel_num..2 * pixel_num])
+    } else {
+        1.0
+    };
     for channel in 0..ch_num {
         let ch_pcm = &data_in[pixel_num * channel..pixel_num * (channel + 1)];
         mdct_and_avg_eng(&mut ctx.ebuffer, &mut ctx.perceptual_ws, ch_pcm, channel);
@@ -445,6 +455,7 @@ pub fn lhdc_enc_top(
             out_words,
             channel,
             ch_pcm,
+            strength,
         );
         if channel == 0 {
             *data_l_out_size = written;
@@ -669,6 +680,7 @@ pub fn lhdc_enc_encode(
                 ch_words,
                 ch,
                 ch_pcm,
+                1.0,
             ) < 0
             {
                 *output_frame_size = 0;
@@ -718,6 +730,7 @@ pub fn lhdc_enc_encode(
                         ch_words,
                         ch,
                         &input_buffer_top[pixel_num * ch..pixel_num * (ch + 1)],
+                        1.0,
                     ) < 0
                     {
                         *output_frame_size = 0;

@@ -1736,3 +1736,46 @@ fn attack_noise_before_onset() {
         );
     }
 }
+
+#[test]
+fn stereo_side_survives_shared_bass() {
+    let frames = 80;
+    let n = 240;
+    let mut pcm = Vec::new();
+    for i in 0..frames * n {
+        let phase = std::f64::consts::TAU * i as f64 / 48000.0;
+        let mid = 3e6 * (phase * 113.0).sin() + 1e6 * (phase * 317.0).sin();
+        let side = 4e5 * (phase * 733.0).sin() + 2e5 * (phase * 2347.0).sin();
+        pcm.extend([(mid + side) as i32, (mid - side) as i32]);
+    }
+    let params = StreamParams {
+        sr: 48000,
+        bps: 24,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: false,
+    };
+    for (bitrate, floor) in [
+        (256_000, 63.0),
+        (320_000, 67.0),
+        (400_000, 70.0),
+        (500_000, 77.0),
+    ] {
+        let encoded = encode_lossy_rust(48000, 24, bitrate, &pcm, frames, n);
+        let refs: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
+        let [left, right] = LossyStreamDecoder::new(params, RefineMode::Standard)
+            .decode_frames(&refs)
+            .unwrap();
+        let reference: Vec<_> = pcm
+            .chunks_exact(2)
+            .take(left.len())
+            .map(|pair| pair[0] - pair[1])
+            .collect();
+        let side: Vec<_> = left.iter().zip(right).map(|(l, r)| l - r).collect();
+        let snr = global_snr_db(&reference, &side);
+        assert!(
+            snr >= floor,
+            "{bitrate} bps side SNR {snr} dB below {floor} dB"
+        );
+    }
+}
