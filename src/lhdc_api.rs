@@ -195,7 +195,7 @@ impl Context {
                         .enc
                         .abr
                         .abr_default_bitrate_inx
-                        .clamp(self.enc.min_bitrate_inx, self.enc.max_bitrate_inx);
+                        .clamp(self.enc.min_bitrate_inx, self.enc.auto_ceiling());
                     self.enc.set_lossless_on(false);
                     self.enc.abr.reset_counters();
                 } else {
@@ -251,7 +251,7 @@ impl Context {
             self.enc.abr.reset_to_default_stage();
             self.enc.abr.abr_default_bitrate_inx
         };
-        let clamped = target_inx.clamp(self.enc.min_bitrate_inx, self.enc.max_bitrate_inx);
+        let clamped = target_inx.clamp(self.enc.min_bitrate_inx, self.enc.auto_ceiling());
         lhdcv5_encoder_set_target_bitrate_inx(&mut self.enc, clamped)?;
         Ok(())
     }

@@ -36,11 +36,6 @@ const LHDC_ENC_IN_SR_44100HZ: SampleFrequency = 44100;
 type SampleFormat = u32;
 const LHDC_ENC_IN_SMPL_FMT_S24: SampleFormat = 24;
 const LHDC_ENC_IN_SMPL_FMT_S16: SampleFormat = 16;
-type SampleFrame = u32;
-const LHDC_ENC_IN_SAMPLE_FRAME_5MS_192000KHZ: SampleFrame = 960;
-const LHDC_ENC_IN_SAMPLE_FRAME_5MS_96000KHZ: SampleFrame = 480;
-const LHDC_ENC_IN_SAMPLE_FRAME_5MS_48000KHZ: SampleFrame = 240;
-const LHDC_ENC_IN_SAMPLE_FRAME_5MS_44100KHZ: SampleFrame = 240;
 type FrameDuration = u32;
 const LHDC_ENC_IN_FRAME_1S: FrameDuration = 10000;
 const LHDC_ENC_IN_FRAME_5MS: FrameDuration = 50;
@@ -58,9 +53,8 @@ const LHDC_ENC_IN_QUALITY_LOW0: Quality = 0;
 
 const ABR_UP_RATE_TIME_CNT: u32 = 300;
 const ABR_DOWN_RATE_TIME_CNT: u32 = 4;
-const ABR_UP_QUEUE_LENGTH_THRESHOLD: u32 = 1;
 const ABR_DOWN_QUEUE_LENGTH_THRESHOLD: u32 = 2;
-const ABR_DOWN_TARGET_STAGE: usize = 0;
+const ABR_RECOVERY_TICKS: u32 = 100;
 
 const VBR_UP_RATE_TIME_CNT: u32 = 100;
 const VBR_DOWN_RATE_TIME_CNT: u32 = 100;
@@ -68,21 +62,14 @@ const VBR_UP_LOSSY_RATIO_THRESHOLD: u32 = 0;
 const VBR_DOWN_LOSSLESS_RATIO_THRESHOLD: u32 = 100;
 const VBR_DEMOTE_TO_LOSSY_QLENGTH_THRESHOLD: u32 = 5;
 
-static ABR_TABLE_44K_50F: [u32; 6] = [1, 2, 3, 4, 5, 5];
-static ABR_TABLE_48K_50F: [u32; 6] = [1, 2, 3, 4, 5, 5];
-static ABR_TABLE_96K_50F: [u32; 6] = [3, 4, 5, 5, 5, 5];
-static ABR_TABLE_192K_50F: [u32; 6] = [3, 4, 5, 5, 5, 5];
-static ABR_TABLE_LLESS_50F: [u32; 6] = [1, 2, 3, 4, 5, 6];
+static ABR_RATES: [u32; 6] = [1, 2, 3, 4, 5, 6];
+static ABR_HIGH_SAMPLE_RATES: [u32; 4] = [3, 4, 5, 6];
 type MtuSize = u32;
 const LHDC_ENC_IN_MTU_MAX: MtuSize = 8192;
 const LHDC_ENC_IN_MTU_2MBPS: MtuSize = 660;
 const LHDC_ENC_IN_MTU_MIN: MtuSize = 300;
 type Version = u32;
 const LHDC_ENC_IN_VERSION_1: Version = 1;
-type ErrorCode = i32;
-const LHDC_ENC_IN_FRET_CODEC_NOT_READY: ErrorCode = -8;
-const LHDC_ENC_IN_FRET_SUCCESS: ErrorCode = 0;
-
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Buffer too small")]
@@ -136,8 +123,8 @@ impl Default for AbrVbrState {
 impl AbrVbrState {
     pub fn new() -> Self {
         Self {
-            abr_table: &ABR_TABLE_48K_50F,
-            abr_table_index: ABR_TABLE_48K_50F.len() - 1,
+            abr_table: &ABR_RATES,
+            abr_table_index: ABR_RATES.len() - 1,
             abr_default_bitrate_inx: LHDC_ENC_IN_QUALITY_LOW,
             abr_max_bitrate_inx: LHDC_ENC_IN_QUALITY_MAX_BITRATE,
             up_bitrate_cnt: 0,
@@ -161,15 +148,10 @@ impl AbrVbrState {
     }
 
     pub fn configure_table(&mut self, sample_rate: u32, is_lless_enabled: bool) {
-        self.abr_table = if is_lless_enabled {
-            &ABR_TABLE_LLESS_50F
+        self.abr_table = if !is_lless_enabled && matches!(sample_rate, 96000 | 192000) {
+            &ABR_HIGH_SAMPLE_RATES
         } else {
-            match sample_rate {
-                44100 => &ABR_TABLE_44K_50F,
-                96000 => &ABR_TABLE_96K_50F,
-                192000 => &ABR_TABLE_192K_50F,
-                _ => &ABR_TABLE_48K_50F,
-            }
+            &ABR_RATES
         };
         self.abr_table_index = self.abr_table.len() - 1;
         self.reset_counters();
@@ -318,134 +300,51 @@ impl Parameters {
 pub const LHDC_ENC_MODE_OPTION_0: Mode = 0;
 pub type Mode = u32;
 
-fn lhdcv5_encoder_cal_frame_size_and_frames_in_packet(handle: &mut Parameters) -> i32 {
+fn update_packet_size(handle: &mut Parameters) -> Result<()> {
     if handle.bits_per_sample_ui != LHDC_ENC_IN_SMPL_FMT_S16
         && handle.bits_per_sample_ui != LHDC_ENC_IN_SMPL_FMT_S24
     {
         error!("Invalid bits per sample ({})!", handle.bits_per_sample_ui);
-        return LHDC_ENC_IN_FRET_CODEC_NOT_READY;
+        return Err(Error::CodecNotReady);
     }
-    if handle.frame_duration == LHDC_ENC_IN_FRAME_5MS {
-        match handle.sample_rate {
-            44100 => {
-                if handle.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_44100KHZ {
-                    error!("Invalid samples per frame ({})!", handle.samples_per_frame);
-                    return LHDC_ENC_IN_FRET_CODEC_NOT_READY;
-                }
-            }
-            48000 => {
-                if handle.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_48000KHZ {
-                    error!("Invalid samples per frame ({})!", handle.samples_per_frame);
-                    return LHDC_ENC_IN_FRET_CODEC_NOT_READY;
-                }
-            }
-            96000 => {
-                if handle.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_96000KHZ {
-                    error!("Invalid samples per frame ({})!", handle.samples_per_frame);
-                    return LHDC_ENC_IN_FRET_CODEC_NOT_READY;
-                }
-            }
-            192000 => {
-                if handle.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_192000KHZ {
-                    error!("Invalid samples per frame ({})!", handle.samples_per_frame);
-                    return LHDC_ENC_IN_FRET_CODEC_NOT_READY;
-                }
-            }
-            _ => {
-                error!("Invalid samples per frame ({})!", handle.samples_per_frame);
-                return LHDC_ENC_IN_FRET_CODEC_NOT_READY;
-            }
-        }
-    } else {
-        error!("Invalid frame duration ({})!", handle.frame_duration);
-        return LHDC_ENC_IN_FRET_CODEC_NOT_READY;
-    }
+    lhdcv5_encoder_get_frame_len(handle)?;
     if handle.encode_interval != LHDC_ENC_IN_INTERVAL_10MS
         && handle.encode_interval != LHDC_ENC_IN_INTERVAL_20MS
     {
         error!("Invalid encode interval ({})!", handle.encode_interval);
-        return LHDC_ENC_IN_FRET_CODEC_NOT_READY;
+        return Err(Error::CodecNotReady);
     }
     if handle.host_mtu_size < LHDC_ENC_IN_MTU_MIN || handle.host_mtu_size > LHDC_ENC_IN_MTU_MAX {
         error!("Invalid AVDTP MTU ({})!", handle.host_mtu_size);
-        return LHDC_ENC_IN_FRET_CODEC_NOT_READY;
+        return Err(Error::CodecNotReady);
     }
-    let bytes_per_sample: u32 = handle.bits_per_sample_ui.wrapping_div(8).wrapping_mul(2);
-    let bytes_per_frame: u32 = handle.samples_per_frame.wrapping_mul(bytes_per_sample);
-    debug!(
-        "sampleRate({}) samples_per_frame({}) bits_per_sample({}) => bytes_per_pcm_frame({})",
-        handle.sample_rate, handle.samples_per_frame, handle.bits_per_sample_ui, bytes_per_frame
-    );
-    let target_bytes_per_second: u32 = handle.actual_bitrate.wrapping_div(8);
-    debug!(
-        "target_bitrate({} kbps) actual_bitrate({})",
-        handle.last_bitrate, handle.actual_bitrate,
-    );
-    let bytes_per_second: u32 = handle.sample_rate.wrapping_mul(bytes_per_sample);
-    let compress_rate: f32 = target_bytes_per_second as f32 / bytes_per_second as f32;
-    let max_output_bytes_per_frame: f32 = bytes_per_frame as f32 * compress_rate;
-    let bytes_per_tick: u32 = handle
-        .sample_rate
-        .wrapping_mul(bytes_per_sample)
-        .wrapping_mul(handle.encode_interval)
-        .wrapping_div(1000);
-    let frames_per_tick: u32 = (bytes_per_tick as f32 / bytes_per_frame as f32 + 0.5f32) as u32;
-    debug!(
-        "pcm_frames_per_tick({}) encode_interval_ms({}) frame_duration({})",
-        frames_per_tick, handle.encode_interval, handle.frame_duration,
-    );
-    let max_output_bytes_per_tick: u32 =
-        (max_output_bytes_per_frame * frames_per_tick as f32) as u32;
-    let mut packet_per_tick: u32 = max_output_bytes_per_tick.wrapping_div(handle.host_mtu_size);
-    packet_per_tick = if packet_per_tick == 0 {
-        1
-    } else {
-        packet_per_tick
-    };
-    handle.frame_per_packet = frames_per_tick.wrapping_div(packet_per_tick).max(1);
-    let max_mtu_limit: u32 = handle.host_mtu_size;
-    let effective_frame_bytes = handle.max_frame_bytes() as f32;
-    while handle.frame_per_packet > 1
-        && effective_frame_bytes * handle.frame_per_packet as f32 > max_mtu_limit as f32
-    {
-        handle.frame_per_packet -= 1;
+    let frame_bytes = handle.max_frame_bytes() as u32;
+    if frame_bytes == 0 || handle.max_frame_per_interval == 0 {
+        return Err(Error::CodecNotReady);
     }
-    handle.max_frame_per_packet = handle.frame_per_packet;
-    if (max_output_bytes_per_frame * handle.frame_per_packet as f32) < handle.host_mtu_size as f32 {
-        handle.target_mtu_size = max_output_bytes_per_frame as u32;
-    } else {
-        handle.target_mtu_size = handle.host_mtu_size.wrapping_div(handle.frame_per_packet);
-    }
+    let frames = (handle.host_mtu_size / frame_bytes)
+        .max(1)
+        .min(handle.max_frame_per_interval);
+    handle.frame_per_packet = frames;
+    handle.max_frame_per_packet = frames;
+    handle.target_mtu_size = handle.encoded_frame_size.min(handle.host_mtu_size / frames);
     debug!(
         "mtu({}), encoded_frame_size({}) => encoded_frame_per_packet({})",
         handle.host_mtu_size, handle.encoded_frame_size, handle.frame_per_packet,
     );
-    LHDC_ENC_IN_FRET_SUCCESS
+    Ok(())
 }
 
-fn read_i32_bits(input: &mut &[u8], bytes: usize) -> i32 {
-    let smear = (4 - bytes) * 8;
-    let mut raw = [0; 4];
-    raw[..bytes].copy_from_slice(&input[..bytes]);
-    *input = &input[bytes..];
-    i32::from_le_bytes(raw) << smear >> smear
-}
-
-fn lhdcv5_encoder_deinterleave24(mut in_0: &[u8], out: &mut [i32], out_samples: usize) {
-    let left: usize = 0;
-    let right: usize = out_samples;
-    for i in 0..out_samples {
-        out[left + i] = read_i32_bits(&mut in_0, 3);
-        out[right + i] = read_i32_bits(&mut in_0, 3);
-    }
-}
-
-fn lhdcv5_encoder_deinterleave16(mut in_0: &[u8], out: &mut [i32], out_samples: usize) {
-    let left: usize = 0;
-    let right: usize = out_samples;
-    for i in 0..out_samples {
-        out[left + i] = read_i32_bits(&mut in_0, 2);
-        out[right + i] = read_i32_bits(&mut in_0, 2);
+fn deinterleave<const BYTES: usize>(pcm: &[u8], output: &mut [i32]) {
+    let sample = |bytes: &[u8]| {
+        let mut word = [0; 4];
+        word[4 - BYTES..].copy_from_slice(bytes);
+        i32::from_le_bytes(word) >> (8 * (4 - BYTES))
+    };
+    let (left, right) = output.split_at_mut(output.len() / 2);
+    for ((l, r), pair) in left.iter_mut().zip(right).zip(pcm.chunks_exact(BYTES * 2)) {
+        *l = sample(&pair[..BYTES]);
+        *r = sample(&pair[BYTES..]);
     }
 }
 
@@ -506,7 +405,7 @@ impl Parameters {
             error!("Invalid bit rate (index) ({bitrate_inx})");
             return Err(Error::InvalidInputParam);
         }
-        if frame_duration != 25 && frame_duration != LHDC_ENC_IN_FRAME_5MS {
+        if frame_duration != LHDC_ENC_IN_FRAME_5MS {
             error!("Invalid frame duration ({frame_duration})!");
             return Err(Error::InvalidInputParam);
         }
@@ -574,7 +473,12 @@ impl Parameters {
         self.lhdc_enc.lossless_on = lless_on;
         self.lhdc_enc.lossless_raw = false;
         self.lhdc_enc.host_mtu = mtu;
-        self.target_bitrate_bps = self.last_bitrate.wrapping_mul(1000);
+        if bitrate_inx == LHDC_ENC_IN_QUALITY_AUTO {
+            self.last_bitrate = self
+                .last_bitrate
+                .min(self.bitrate_table[self.auto_ceiling() as usize]);
+        }
+        self.target_bitrate_bps = self.last_bitrate * 1000;
         self.pending_lossless_on = None;
         self.pending_lossless_raw = None;
         lhdc_enc_init(
@@ -586,44 +490,9 @@ impl Parameters {
             &mut self.lhdc_enc,
         )?;
         lhdc_enc_get_samples_per_frame(&mut samples_per_frame, &mut self.lhdc_enc);
-        self.samples_per_frame = samples_per_frame as _;
-        if self.frame_duration == LHDC_ENC_IN_FRAME_5MS {
-            match self.sample_rate {
-                44100 => {
-                    if self.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_44100KHZ {
-                        error!("Invalid samples per frame ({})!", self.samples_per_frame);
-                        return Err(Error::CodecNotReady);
-                    }
-                }
-                48000 => {
-                    if self.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_48000KHZ {
-                        error!("Invalid samples per frame ({})!", self.samples_per_frame);
-                        return Err(Error::CodecNotReady);
-                    }
-                }
-                96000 => {
-                    if self.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_96000KHZ {
-                        error!("Invalid samples per frame ({})!", self.samples_per_frame);
-                        return Err(Error::CodecNotReady);
-                    }
-                }
-                192000 => {
-                    if self.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_192000KHZ {
-                        error!("Invalid samples per frame ({})!", self.samples_per_frame);
-                        return Err(Error::CodecNotReady);
-                    }
-                }
-                _ => {
-                    error!("Invalid sample rate ({})!", self.sample_rate);
-                    return Err(Error::CodecNotReady);
-                }
-            }
-        } else {
-            error!("Invalid frame duration ({})!", self.frame_duration);
-            return Err(Error::CodecNotReady);
-        }
+        self.samples_per_frame = samples_per_frame as u32;
         self.refresh_frame_size()?;
-        lhdcv5_encoder_cal_frame_size_and_frames_in_packet(self);
+        update_packet_size(self)?;
         info!("Init Encoder: [sampleRate={} bit_per_sample={} bitrate={} samples_per_frame={} mtu={} encoded_frame_size={} encode_interval={} frame_duration={} frame_per_packet={} max_frame_per_interval={}",
             self.sample_rate,
             self.bits_per_sample,
@@ -637,6 +506,23 @@ impl Parameters {
             self.max_frame_per_interval,
         );
         Ok(())
+    }
+
+    pub(super) fn auto_ceiling(&self) -> u32 {
+        // The link must fit the whole nominal frame, even when compression fails.
+        (self.min_bitrate_inx..=self.max_bitrate_inx)
+            .rev()
+            .find(|&index| {
+                let bps = self.bitrate_table[index as usize] * 1000;
+                let bytes = channel_payload_bytes(
+                    2,
+                    self.sample_rate as i32,
+                    self.frame_duration as i32,
+                    bps as i32,
+                );
+                2 + 2 * bytes <= self.host_mtu_size as i32
+            })
+            .unwrap_or(self.min_bitrate_inx)
     }
 
     fn max_frame_bytes(&self) -> usize {
@@ -695,7 +581,7 @@ impl Parameters {
                 && self.samples_per_frame > 0
                 && !self.update_frame_info
             {
-                let _ = lhdcv5_encoder_cal_frame_size_and_frames_in_packet(self);
+                let _ = update_packet_size(self);
             }
         } else {
             self.pending_lossless_on = Some(allow);
@@ -749,7 +635,7 @@ impl Parameters {
                 && self.samples_per_frame > 0
                 && !self.update_frame_info
             {
-                let _ = lhdcv5_encoder_cal_frame_size_and_frames_in_packet(self);
+                let _ = update_packet_size(self);
             }
         } else {
             self.pending_lossless_raw = Some(enabled);
@@ -768,10 +654,17 @@ impl Parameters {
         self.host_mtu_size = mtu;
         self.lhdc_enc.host_mtu = mtu;
         self.update_frame_info = true;
-        if lhdcv5_encoder_cal_frame_size_and_frames_in_packet(self) != LHDC_ENC_IN_FRET_SUCCESS {
-            return Err(Error::CodecNotReady);
+        if self.quality_status == LHDC_ENC_IN_QUALITY_AUTO {
+            let ceiling = self.auto_ceiling();
+            if self.target_bitrate_bps > self.bitrate_table[ceiling as usize] * 1000 {
+                lhdcv5_encoder_set_target_bitrate_inx(self, ceiling)?;
+                self.abr.reset_counters();
+                if ceiling < LHDC_ENC_IN_QUALITY_HIGH {
+                    self.apply_or_defer_lossless_on(false);
+                }
+            }
         }
-        Ok(())
+        update_packet_size(self)
     }
 }
 pub fn lhdcv5_encoder_get_bitrate(bitrate_inx: u32, bitrate_table: &[u32]) -> Result<u32> {
@@ -783,17 +676,11 @@ pub fn lhdcv5_encoder_get_bitrate(bitrate_inx: u32, bitrate_table: &[u32]) -> Re
 }
 
 pub fn lhdcv5_encoder_get_bitrate_inx(bitrate: u32, bitrate_table: &[u32]) -> Result<u32> {
-    let mut index: u32 = 0;
-    if bitrate > bitrate_table[bitrate_table.len() - 1] {
-        return Err(Error::InvalidInputParam);
-    }
-    while index < bitrate_table.len() as _ {
-        if bitrate_table[index as usize] >= bitrate {
-            break;
-        }
-        index = index.wrapping_add(1);
-    }
-    Ok(index)
+    bitrate_table
+        .iter()
+        .position(|&rate| rate >= bitrate)
+        .map(|index| index as u32)
+        .ok_or(Error::InvalidInputParam)
 }
 
 pub fn lhdcv5_encoder_set_target_bitrate_inx(
@@ -805,7 +692,10 @@ pub fn lhdcv5_encoder_set_target_bitrate_inx(
         return Err(Error::InvalidInputParam);
     }
     let target_bitrate = lhdcv5_encoder_get_bitrate(bitrate_inx, lhdc.bitrate_table)?;
-    let target_bps = target_bitrate.wrapping_mul(1000);
+    let target_bps = target_bitrate * 1000;
+    if bitrate_inx < LHDC_ENC_IN_QUALITY_HIGH && lhdc.pending_lossless_on == Some(true) {
+        lhdc.apply_or_defer_lossless_on(false);
+    }
     if target_bitrate != lhdc.last_bitrate || target_bps != lhdc.target_bitrate_bps {
         lhdc.last_bitrate = target_bitrate;
         lhdc.target_bitrate_bps = target_bps;
@@ -910,39 +800,13 @@ pub fn lhdcv5_encoder_set_min_bitrate_inx(
 }
 
 pub fn lhdcv5_encoder_get_frame_len(lhdc: &Parameters) -> Result<u32> {
-    if lhdc.frame_duration == LHDC_ENC_IN_FRAME_5MS {
-        match lhdc.sample_rate {
-            44100 => {
-                if lhdc.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_44100KHZ {
-                    error!("Invalid samples per frame ({})!", lhdc.samples_per_frame);
-                    return Err(Error::CodecNotReady);
-                }
-            }
-            48000 => {
-                if lhdc.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_48000KHZ {
-                    error!("Invalid samples per frame ({})!", lhdc.samples_per_frame);
-                    return Err(Error::CodecNotReady);
-                }
-            }
-            96000 => {
-                if lhdc.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_96000KHZ {
-                    error!("Invalid samples per frame ({})!", lhdc.samples_per_frame);
-                    return Err(Error::CodecNotReady);
-                }
-            }
-            192000 => {
-                if lhdc.samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_192000KHZ {
-                    error!("Invalid samples per frame ({})!", lhdc.samples_per_frame);
-                    return Err(Error::CodecNotReady);
-                }
-            }
-            _ => {
-                error!("Invalid sample rate ({})!", lhdc.sample_rate);
-                return Err(Error::CodecNotReady);
-            }
-        }
-    } else {
-        error!("Invalid frame duration ({})!", lhdc.frame_duration);
+    let expected = match lhdc.sample_rate {
+        44100 | 48000 => 240,
+        96000 => 480,
+        192000 => 960,
+        _ => return Err(Error::CodecNotReady),
+    };
+    if lhdc.frame_duration != LHDC_ENC_IN_FRAME_5MS || lhdc.samples_per_frame != expected {
         return Err(Error::CodecNotReady);
     }
     Ok(lhdc.samples_per_frame)
@@ -965,42 +829,7 @@ pub fn lhdcv5_encoder_encode(
         error!("Invalid version ({})!", lhdc.version);
         return Err(Error::InvalidCodec);
     }
-    let samples_per_frame = lhdc.samples_per_frame;
-    if lhdc.frame_duration == LHDC_ENC_IN_FRAME_5MS {
-        match lhdc.sample_rate {
-            44100 => {
-                if samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_44100KHZ {
-                    error!("Invalid samples per frame ({})!", samples_per_frame);
-                    return Err(Error::CodecNotReady);
-                }
-            }
-            48000 => {
-                if samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_48000KHZ {
-                    error!("Invalid samples per frame ({samples_per_frame})!");
-                    return Err(Error::CodecNotReady);
-                }
-            }
-            96000 => {
-                if samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_96000KHZ {
-                    error!("Invalid samples per frame ({samples_per_frame})!");
-                    return Err(Error::CodecNotReady);
-                }
-            }
-            192000 => {
-                if samples_per_frame != LHDC_ENC_IN_SAMPLE_FRAME_5MS_192000KHZ {
-                    error!("Invalid samples per frame ({samples_per_frame})!");
-                    return Err(Error::CodecNotReady);
-                }
-            }
-            _ => {
-                error!("Invalid sample rate ({})!", lhdc.sample_rate);
-                return Err(Error::CodecNotReady);
-            }
-        }
-    } else {
-        error!("Invalid frame duration ({})!", lhdc.frame_duration);
-        return Err(Error::CodecNotReady);
-    }
+    let samples_per_frame = lhdcv5_encoder_get_frame_len(lhdc)?;
     if lhdc.input_cbuf.is_empty() {
         let mut recalc_fpp = false;
         if let Some(ll_raw) = lhdc.pending_lossless_raw.take() {
@@ -1017,11 +846,8 @@ pub fn lhdcv5_encoder_encode(
             lhdc.refresh_frame_size()?;
             recalc_fpp = true;
         }
-        if recalc_fpp
-            && lhdcv5_encoder_cal_frame_size_and_frames_in_packet(&mut *lhdc)
-                != LHDC_ENC_IN_FRET_SUCCESS
-        {
-            return Err(Error::CodecNotReady);
+        if recalc_fpp {
+            update_packet_size(lhdc)?;
         }
     }
     // A retry must see the same MDCT overlap, masking and predictor history.
@@ -1041,30 +867,16 @@ pub fn lhdcv5_encoder_encode(
         error!("Invalid encoded frames bytes ({})!", encoded_frame_size);
         return Err(Error::CodecNotReady);
     }
-    let bytes_per_frame_in = samples_per_frame
-        .wrapping_mul(ch_num)
-        .wrapping_mul(lhdc.bits_per_sample)
-        .wrapping_div(8);
-    let bytes_per_frame = (samples_per_frame.wrapping_mul(ch_num) as usize)
-        .wrapping_mul(::core::mem::size_of::<i32>()) as u32;
-    if in_0.len() < bytes_per_frame_in as _
-        || lhdc.enc_in_buf.len() * std::mem::size_of::<i32>() < bytes_per_frame as usize
-    {
-        error!(
-            "Input buffer is not enough ({}) ({}) ({}) ({})!",
-            in_0.len(),
-            lhdc.enc_in_buf.len() * std::mem::size_of::<i32>(),
-            bytes_per_frame_in,
-            bytes_per_frame,
-        );
+    let samples = (samples_per_frame * ch_num) as usize;
+    let input_bytes = samples * (lhdc.bits_per_sample / 8) as usize;
+    if in_0.len() < input_bytes || lhdc.enc_in_buf.len() < samples {
         return Err(Error::BufTooSmall);
     }
-    // TODO(b/454096420) Should probably make the buffer an `i32` buffer by default
     let in_tmp = &mut lhdc.enc_in_buf;
     if lhdc.bits_per_sample_ui == LHDC_ENC_IN_SMPL_FMT_S24 {
-        lhdcv5_encoder_deinterleave24(in_0, in_tmp, samples_per_frame as usize);
+        deinterleave::<3>(in_0, &mut in_tmp[..samples]);
     } else if lhdc.bits_per_sample_ui == LHDC_ENC_IN_SMPL_FMT_S16 {
-        lhdcv5_encoder_deinterleave16(in_0, in_tmp, samples_per_frame as usize);
+        deinterleave::<2>(in_0, &mut in_tmp[..samples]);
     } else {
         error!("Invalid bits per sample ({})!", lhdc.bits_per_sample_ui);
         return Err(Error::CodecNotReady);
@@ -1096,9 +908,12 @@ pub fn lhdcv5_encoder_encode(
     if lhdc.abr.is_lless_enabled == 1 && lhdc.abr.is_lless_on == 1 {
         if lhdc.abr.is_lless_raw == 1 {
             if lhdc.lhdc_enc.last_frame_raw_mismatch {
-                let target =
-                    LHDC_ENC_IN_QUALITY_HIGH5.clamp(lhdc.min_bitrate_inx, lhdc.max_bitrate_inx);
-                let _ = lhdcv5_encoder_set_target_bitrate_inx(lhdc, target);
+                let target = if lhdc.quality_status == LHDC_ENC_IN_QUALITY_AUTO {
+                    lhdc.auto_ceiling()
+                } else {
+                    lhdc.max_bitrate_inx
+                };
+                lhdcv5_encoder_set_target_bitrate_inx(lhdc, target)?;
                 lhdc.abr.lless_dn_bitrate_sum = 0;
                 lhdc.abr.lless_dn_bitrate_cnt = 0;
                 lhdc.abr.lless_up_check_bitrate_cnt = 0;
@@ -1130,7 +945,7 @@ pub fn lhdcv5_encoder_vbr_process(lhdc: &mut Parameters) -> Result<()> {
     lhdc.abr.lless_dn_check_bitrate_cnt = lhdc.abr.lless_dn_check_bitrate_cnt.wrapping_add(1);
 
     let min_vbr = LHDC_ENC_IN_QUALITY_HIGH.max(lhdc.min_bitrate_inx);
-    let max_vbr = LHDC_ENC_IN_QUALITY_HIGH5.min(lhdc.max_bitrate_inx);
+    let max_vbr = LHDC_ENC_IN_QUALITY_HIGH5.min(lhdc.auto_ceiling());
     let cur_inx = lhdcv5_encoder_get_bitrate_inx(lhdc.last_bitrate, lhdc.bitrate_table)?;
 
     if lhdc.abr.lless_dn_check_bitrate_cnt >= lhdc.abr.lless_dn_rate_time_cnt {
@@ -1173,7 +988,7 @@ pub fn lhdcv5_encoder_vbr_plus_process(lhdc: &mut Parameters) -> Result<()> {
     if lhdc.abr.lless_dn_check_bitrate_cnt >= lhdc.abr.lless_dn_rate_time_cnt {
         lhdc.abr.reset_vbr_dn_counters();
         let min_vbr = LHDC_ENC_IN_QUALITY_HIGH.max(lhdc.min_bitrate_inx);
-        let max_vbr = LHDC_ENC_IN_QUALITY_HIGH5.min(lhdc.max_bitrate_inx);
+        let max_vbr = LHDC_ENC_IN_QUALITY_HIGH5.min(lhdc.auto_ceiling());
         let cur_inx = lhdcv5_encoder_get_bitrate_inx(lhdc.last_bitrate, lhdc.bitrate_table)?;
         if cur_inx > min_vbr && cur_inx <= max_vbr {
             lhdcv5_encoder_set_target_bitrate_inx(lhdc, cur_inx - 1)?;
@@ -1184,71 +999,63 @@ pub fn lhdcv5_encoder_vbr_plus_process(lhdc: &mut Parameters) -> Result<()> {
 }
 
 fn abr_step_lossy(lhdc: &mut Parameters, queue_len: u32) -> Result<()> {
-    let dn_threshold = if lhdc.abr.is_lless_enabled == 1 {
-        ABR_DOWN_QUEUE_LENGTH_THRESHOLD
-    } else {
-        0
-    };
-
+    let table = lhdc.abr.abr_table;
+    let current = lhdcv5_encoder_get_bitrate_inx(lhdc.last_bitrate, lhdc.bitrate_table)?;
     if lhdc.abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
         let avg_q = lhdc.abr.dn_bitrate_sum / lhdc.abr.dn_bitrate_cnt;
         lhdc.abr.dn_bitrate_cnt = 0;
         lhdc.abr.dn_bitrate_sum = 0;
-
-        if avg_q > dn_threshold {
-            let last_inx = lhdcv5_encoder_get_bitrate_inx(lhdc.last_bitrate, lhdc.bitrate_table)?;
-            let target_stage = ABR_DOWN_TARGET_STAGE;
-            let target_inx =
-                lhdc.abr.abr_table[target_stage].clamp(lhdc.min_bitrate_inx, lhdc.max_bitrate_inx);
-            if target_inx <= last_inx && target_stage < lhdc.abr.abr_table_index {
-                lhdcv5_encoder_set_target_bitrate_inx(lhdc, target_inx)?;
-                lhdc.abr.up_bitrate_cnt = 0;
-                lhdc.abr.up_bitrate_sum = 0;
+        if avg_q > 0 {
+            let stage = if avg_q > ABR_DOWN_QUEUE_LENGTH_THRESHOLD {
+                0
+            } else {
+                table
+                    .partition_point(|&rate| rate < current)
+                    .saturating_sub(1)
+            };
+            let target = table[stage].clamp(lhdc.min_bitrate_inx, lhdc.auto_ceiling());
+            if target < current {
+                lhdcv5_encoder_set_target_bitrate_inx(lhdc, target)?;
             }
-            lhdc.abr.abr_table_index = target_stage;
+            lhdc.abr.abr_table_index = stage;
+            lhdc.abr.reset_abr_counters();
         }
     }
 
-    if lhdc.abr.up_bitrate_cnt >= ABR_UP_RATE_TIME_CNT {
-        let up_sum = lhdc.abr.up_bitrate_sum;
-        lhdc.abr.up_bitrate_cnt = 0;
-        lhdc.abr.up_bitrate_sum = 0;
-
-        if up_sum < ABR_UP_QUEUE_LENGTH_THRESHOLD {
-            let last_inx = lhdcv5_encoder_get_bitrate_inx(lhdc.last_bitrate, lhdc.bitrate_table)?;
-            let max_stage = lhdc.abr.abr_table.len() - 1;
-            let can_promote = lhdc.abr.is_lless_enabled == 1
-                && lhdc.lhdc_enc.lossless_enable
-                && matches!(lhdc.sample_rate, 48000 | 96000)
-                && lhdc.last_bitrate >= 400;
-
-            if can_promote {
-                let promote_inx =
-                    LHDC_ENC_IN_QUALITY_HIGH2.clamp(lhdc.min_bitrate_inx, lhdc.max_bitrate_inx);
-                lhdcv5_encoder_set_target_bitrate_inx(lhdc, promote_inx)?;
-                lhdc.abr.reset_counters();
-                lhdc.set_lossless_on(true);
-                return Ok(());
-            }
-
-            let next_stage = (lhdc.abr.abr_table_index + 1).min(max_stage);
-            let next_inx =
-                lhdc.abr.abr_table[next_stage].clamp(lhdc.min_bitrate_inx, lhdc.max_bitrate_inx);
-            if next_inx >= last_inx && next_stage > lhdc.abr.abr_table_index {
-                lhdcv5_encoder_set_target_bitrate_inx(lhdc, next_inx)?;
-                lhdc.abr.dn_bitrate_cnt = 0;
-                lhdc.abr.dn_bitrate_sum = 0;
-            }
-            lhdc.abr.abr_table_index = next_stage;
+    let recovery = if current < LHDC_ENC_IN_QUALITY_LOW {
+        ABR_RECOVERY_TICKS
+    } else {
+        ABR_UP_RATE_TIME_CNT
+    };
+    if queue_len == 0 && lhdc.abr.up_bitrate_cnt >= recovery {
+        let ceiling = lhdc.auto_ceiling();
+        let promote = lhdc.lhdc_enc.lossless_enable
+            && matches!(lhdc.sample_rate, 48000 | 96000)
+            && current >= LHDC_ENC_IN_QUALITY_LOW
+            && ceiling >= LHDC_ENC_IN_QUALITY_HIGH;
+        if promote {
+            lhdcv5_encoder_set_target_bitrate_inx(lhdc, LHDC_ENC_IN_QUALITY_HIGH2.min(ceiling))?;
+            lhdc.abr.reset_counters();
+            lhdc.apply_or_defer_lossless_on(true);
+            return Ok(());
         }
+        if let Some(stage) = table
+            .iter()
+            .position(|&rate| rate > current && rate <= ceiling)
+        {
+            lhdcv5_encoder_set_target_bitrate_inx(lhdc, table[stage])?;
+            lhdc.abr.abr_table_index = stage;
+        }
+        lhdc.abr.reset_abr_counters();
     }
 
     if queue_len > 0 {
-        lhdc.abr.up_bitrate_sum = lhdc.abr.up_bitrate_sum.saturating_add(queue_len);
-        lhdc.abr.dn_bitrate_sum = lhdc.abr.dn_bitrate_sum.saturating_add(queue_len);
+        lhdc.abr.up_bitrate_cnt = 0;
+    } else {
+        lhdc.abr.up_bitrate_cnt += 1;
     }
-    lhdc.abr.up_bitrate_cnt = lhdc.abr.up_bitrate_cnt.wrapping_add(1);
-    lhdc.abr.dn_bitrate_cnt = lhdc.abr.dn_bitrate_cnt.wrapping_add(1);
+    lhdc.abr.dn_bitrate_sum = lhdc.abr.dn_bitrate_sum.saturating_add(queue_len);
+    lhdc.abr.dn_bitrate_cnt += 1;
     Ok(())
 }
 
@@ -1278,7 +1085,7 @@ pub fn lhdcv5_encoder_adjust_bitrate(lhdc: &mut Parameters, queue_len: u32) -> R
             lhdcv5_encoder_set_target_bitrate_inx(lhdc, demote_inx)?;
             lhdc.abr.abr_table_index = demote_stage;
             lhdc.abr.reset_counters();
-            lhdc.set_lossless_on(false);
+            lhdc.apply_or_defer_lossless_on(false);
             return Ok(());
         }
     } else if lhdc.abr.is_lless_raw == 1 {

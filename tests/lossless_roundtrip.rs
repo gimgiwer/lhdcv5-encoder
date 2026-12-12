@@ -6,7 +6,8 @@ use common::ref_decoder::{
 use common::signals::{dc, frame_ch, impulse, silence, sine_mono, sine_stereo, white_noise};
 use common::vectors::pack_pcm;
 use lhdcv5::lhdc_api::{
-    Context, LHDC_ENC_INTERVAL_20MS, LHDC_FRAME_5MS, LHDC_QUALITY_HIGH5, LHDC_VERSION_1,
+    Context, LHDC_ENC_INTERVAL_20MS, LHDC_FRAME_5MS, LHDC_QUALITY_AUTO, LHDC_QUALITY_HIGH5,
+    LHDC_VERSION_1,
 };
 use lhdcv5::lhdc_enc::lhdc_enc_header::{
     enc_modify_enc_frm_len_header_v2, enc_process_header, enc_process_header_v2, Header,
@@ -1016,4 +1017,104 @@ fn packet_raw_reserves_fallback_space_before_encoding() {
     ctx.enc_process(&pcm, &mut out, &mut bytes, &mut frames)
         .unwrap();
     assert_eq!((bytes, frames), (564, 1));
+}
+
+#[test]
+fn auto_rate_tracks_queue_and_recovers_without_lossless() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+    for _ in 0..5 {
+        ctx.adjust_bitrate(1).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 320);
+    for _ in 0..120 {
+        ctx.adjust_bitrate(0).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 400);
+    for _ in 0..305 {
+        ctx.adjust_bitrate(0).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 500);
+    assert_eq!(ctx.lossless_status(), 0);
+    for _ in 0..5 {
+        ctx.adjust_bitrate(12).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 160);
+}
+
+#[test]
+fn auto_lossless_requires_a_full_tier_within_mtu_and_quality_cap() {
+    for (bits, mtu, max_index, target, active) in [
+        (16, 665, 12, 1000, 1),
+        (16, 1000, 6, 500, 0),
+        (24, 665, 12, 500, 0),
+        (24, 1000, 12, 1500, 1),
+    ] {
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(
+            48000,
+            bits,
+            LHDC_QUALITY_AUTO,
+            LHDC_FRAME_5MS,
+            mtu,
+            LHDC_ENC_INTERVAL_20MS,
+            true,
+        )
+        .unwrap();
+        ctx.set_max_bitrate_inx(max_index).unwrap();
+        for _ in 0..301 {
+            ctx.adjust_bitrate(0).unwrap();
+        }
+        assert_eq!(
+            (ctx.last_bitrate(), ctx.lossless_status()),
+            (target, active)
+        );
+    }
+}
+
+#[test]
+fn auto_rechecks_lossless_budget_when_mtu_shrinks() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 1000, true);
+    for _ in 0..301 {
+        ctx.adjust_bitrate(0).unwrap();
+    }
+    assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (1100, 1));
+    ctx.set_current_mtu(665).unwrap();
+    assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (1000, 1));
+    ctx.set_current_mtu(500).unwrap();
+    assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (500, 0));
+    assert_eq!(packet(&mut ctx, 500).unwrap().len(), 314);
+}
+
+#[test]
+fn auto_cancels_pending_promotion_before_packet_flush() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 1000, true);
+    for _ in 0..300 {
+        ctx.adjust_bitrate(0).unwrap();
+    }
+    assert!(packet(&mut ctx, 1000).unwrap().is_empty());
+    ctx.adjust_bitrate(0).unwrap();
+    assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (1100, 0));
+    for _ in 0..5 {
+        ctx.adjust_bitrate(1).unwrap();
+    }
+    assert!(packet(&mut ctx, 1000).unwrap().is_empty());
+    assert_eq!(packet(&mut ctx, 1000).unwrap().len(), 756);
+    assert!(packet(&mut ctx, 1000).unwrap().is_empty());
+    assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (500, 0));
+}
+
+#[test]
+fn raw_fallback_respects_auto_mtu_ceiling() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, true);
+    ctx.set_lossless_raw_enable(true).unwrap();
+    for _ in 0..301 {
+        ctx.adjust_bitrate(0).unwrap();
+    }
+    let pcm = pack_pcm(&white_noise(1, 240, 16, 0x4816), 16);
+    let mut out = [0; 665];
+    let (mut bytes, mut frames) = (0, 0);
+    ctx.enc_process(&pcm, &mut out, &mut bytes, &mut frames)
+        .unwrap();
+    assert_eq!((bytes, frames), (626, 1));
+    assert_eq!(ctx.last_bitrate(), 1000);
 }

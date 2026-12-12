@@ -102,6 +102,14 @@ Disassembly of `lhdcv5_encoder_init` (`0x134e0..0x13760` in `liblhdcv5.so`) give
 
 `lhdcv5BT_adjust_bitrate(handle, queueLength)` implements a two-regime state machine switching between lossy ABR and lossless VBR (`liblhdcv5BT_enc.so` `0x49b0..0x5ab0`, `liblhdcv5.so` `0x1038c..0x11500`, `src/lhdcv5BT_abr.c`).
 
+### Rust AUTO policy
+
+The Rust packetizer divides the encoder MTU by the largest possible frame, including its two-byte header and any enabled RAW fallback that fits. The packet interval limits the number of frames. The formulas in section 1.5 and the transitions below describe the vendor implementation.
+
+In lossy AUTO mode, the encoder checks the integer mean of four queue readings on the next call. A mean of one or two steps down one tier. A larger mean selects the lowest allowed recovery tier. The encoder waits for 100 consecutive empty readings below 400 kbps and 300 at or above 400 kbps before trying a higher tier. A nonempty reading cancels the clean streak. At 48 kHz, the top lossy AUTO tier is 500 kbps.
+
+Lossless promotion requires explicit opt-in, a supported format, and room for a complete HIGH frame under both the quality limit and MTU. Only enable it for a receiver known to decode lossless frames. The queue length does not measure available link throughput. If a transport already controls the bitrate, use its controller with the bitrate setters and leave the library's AUTO loop idle.
+
 ### 2.1 `lhdcv5_abr_para_t` state fields
 
 Verified offsets inside `lhdcv5_abr_para_t` (`vendor_ref/aosp-lhdc-v525/include/lhdcv5_api.h` and `liblhdcv5.so`):
