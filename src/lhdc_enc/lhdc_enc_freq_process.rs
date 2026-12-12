@@ -71,20 +71,20 @@ impl RepeatingChannels {
 }
 
 pub struct Top {
-    pub size: libc::c_int,
-    pub repeating: libc::c_int,
-    pub offset_num: libc::c_int,
-    pub num1: libc::c_int,
-    pub num2: libc::c_int,
-    pub num3: libc::c_int,
-    pub num4: libc::c_int,
+    pub size: i32,
+    pub repeating: i32,
+    pub offset_num: i32,
+    pub num1: i32,
+    pub num2: i32,
+    pub num3: i32,
+    pub num4: i32,
     pub kiss_fft_cfg: State,
     pub freqency_win: Box<[i32]>,
     pub pre_twid: Box<[Complex]>,
     pub pos_twid: Box<[Complex]>,
     pub frequency_process_ch_num: RepeatingChannels,
     pub frequency_buffers: FrequencyBuffers,
-    pub pos_twid_scalar_shift: libc::c_int,
+    pub pos_twid_scalar_shift: i32,
 }
 
 impl Top {
@@ -99,65 +99,30 @@ impl Top {
         self.frequency_process_ch_num.reset();
         self.frequency_buffers.reset();
 
-        self.resolve()
+        self.prepare_twiddles()
     }
 
-    // TODO(b/454096420) better name
-    fn resolve(&mut self) {
-        let num1 = self.num1;
-        let num2 = self.num2;
-        let sft_num = self.offset_num;
-        self.pos_twid_scalar_shift = calc_pos_twid_scale_int_bits(num2);
-        let scale = ((1 as libc::c_int) << sft_num) as f32 / num2 as f32;
-        let pos_twid_scalar_shift_val = (1 as libc::c_longlong) << self.pos_twid_scalar_shift;
-        for i in 0..num2 as usize {
-            let mut x = (-PI * (i as libc::c_double + 0.25f64) / num1 as libc::c_double) as f32;
-            let mut r_tmp = ((x as libc::c_double).cos() as f32
-                * ((1 as libc::c_longlong) << 31 as libc::c_int) as f32)
-                as libc::c_longlong;
-            let mut i_tmp = ((x as libc::c_double).sin() as f32
-                * ((1 as libc::c_longlong) << 31 as libc::c_int) as f32)
-                as libc::c_longlong;
-            if r_tmp > 2147483647 as libc::c_int as libc::c_longlong {
-                self.pre_twid[i].r = 2147483647 as libc::c_int;
-            } else if r_tmp < (-(2147483647 as libc::c_int) - 1 as libc::c_int) as libc::c_longlong
-            {
-                self.pre_twid[i].r = -(2147483647 as libc::c_int) - 1 as libc::c_int;
-            } else {
-                self.pre_twid[i].r = r_tmp as libc::c_int;
-            }
-            if i_tmp > 2147483647 as libc::c_int as libc::c_longlong {
-                self.pre_twid[i].i = 2147483647 as libc::c_int;
-            } else if i_tmp < (-(2147483647 as libc::c_int) - 1 as libc::c_int) as libc::c_longlong
-            {
-                self.pre_twid[i].i = -(2147483647 as libc::c_int) - 1 as libc::c_int;
-            } else {
-                self.pre_twid[i].i = i_tmp as libc::c_int;
-            }
-            x = (-PI * i as libc::c_double / num1 as libc::c_double) as f32;
-            r_tmp = (((x as libc::c_double).cos() * scale as libc::c_double) as f32
-                * pos_twid_scalar_shift_val as f32) as libc::c_longlong;
-            i_tmp = (((x as libc::c_double).sin() * scale as libc::c_double) as f32
-                * pos_twid_scalar_shift_val as f32) as libc::c_longlong;
-            if r_tmp > 2147483647 as libc::c_int as libc::c_longlong {
-                self.pos_twid[i].r = 2147483647 as libc::c_int;
-            } else if r_tmp < (-(2147483647 as libc::c_int) - 1 as libc::c_int) as libc::c_longlong
-            {
-                self.pos_twid[i].r = -(2147483647 as libc::c_int) - 1 as libc::c_int;
-            } else {
-                self.pos_twid[i].r = r_tmp as libc::c_int;
-            }
-            if i_tmp > 2147483647 as libc::c_int as libc::c_longlong {
-                self.pos_twid[i].i = 2147483647 as libc::c_int;
-            } else if i_tmp < (-(2147483647 as libc::c_int) - 1 as libc::c_int) as libc::c_longlong
-            {
-                self.pos_twid[i].i = -(2147483647 as libc::c_int) - 1 as libc::c_int;
-            } else {
-                self.pos_twid[i].i = i_tmp as libc::c_int;
-            }
+    fn prepare_twiddles(&mut self) {
+        self.pos_twid_scalar_shift = calc_pos_twid_scale_int_bits(self.num2);
+        let scale = f64::from((1 << self.offset_num) as f32 / self.num2 as f32);
+        let gain = (1_u64 << self.pos_twid_scalar_shift) as f32;
+        // Keep the original f32 rounding before each fixed-point conversion.
+        for (i, (pre, post)) in self
+            .pre_twid
+            .iter_mut()
+            .zip(&mut self.pos_twid)
+            .take(self.num2 as usize)
+            .enumerate()
+        {
+            let angle = |k: f64| f64::from((-PI * k / f64::from(self.num1)) as f32);
+            let (sin, cos) = angle(i as f64 + 0.25).sin_cos();
+            pre.r = q31(cos as f32);
+            pre.i = q31(sin as f32);
+            let (sin, cos) = angle(i as f64).sin_cos();
+            post.r = ((cos * scale) as f32 * gain) as i32;
+            post.i = ((sin * scale) as f32 * gain) as i32;
         }
         lhdc_enc_lossy_frequency_overlap(self.repeating, &mut self.freqency_win);
-        self.pos_twid_scalar_shift = calc_pos_twid_scale_int_bits(self.num2);
         self.kiss_fft_cfg.reset(self.num2, 0);
     }
 
@@ -182,24 +147,18 @@ impl Top {
         }
     }
 }
-fn calc_pos_twid_scale_int_bits(n4: libc::c_int) -> libc::c_int {
-    if n4 <= 0 as libc::c_int {
-        return 0 as libc::c_int;
-    }
-    let mut i: libc::c_int = 0;
-    let mut keep_positive_bits: libc::c_int = 0 as libc::c_int;
-    while (1 as libc::c_int) << i <= ((1 as libc::c_int) << 15 as libc::c_int) / n4 {
-        keep_positive_bits += 1;
-        i += 1;
-    }
-    31 as libc::c_int - keep_positive_bits
+fn q31(value: f32) -> i32 {
+    (value * (1_u32 << 31) as f32) as i32
 }
 
-pub fn lhdc_enc_lossy_frequency_operation(
-    frequency: &mut Top,
-    _c: libc::c_int,
-    output: &mut [i32],
-) {
+fn calc_pos_twid_scale_int_bits(n: i32) -> i32 {
+    if n <= 0 {
+        return 0;
+    }
+    ((1_u32 << 15) / n as u32).leading_zeros() as i32 - 1
+}
+
+pub fn lhdc_enc_lossy_frequency_operation(frequency: &mut Top, _c: i32, output: &mut [i32]) {
     let input =
         <[i32]>::mut_from_bytes(frequency.frequency_buffers.fft_coef_in.as_mut_bytes()).unwrap();
 
@@ -266,19 +225,10 @@ pub fn lhdc_enc_lossy_frequency_operation(
                 >> pos_twid_scalar_shift) as i32;
     }
 }
-pub fn lhdc_enc_lossy_frequency_overlap(repeating: libc::c_int, win_hann: &mut [i32]) {
+pub fn lhdc_enc_lossy_frequency_overlap(repeating: i32, win_hann: &mut [i32]) {
     for (i, hann) in win_hann.iter_mut().take(repeating as usize).enumerate() {
-        let sin_tmp =
-            (0.5f64 * PI * (i as libc::c_double + 0.5f64) / repeating as libc::c_double).sin();
+        let sin_tmp = (0.5f64 * PI * (i as f64 + 0.5f64) / repeating as f64).sin();
         let win_data = (0.5f64 * PI * sin_tmp * sin_tmp).sin() as f32;
-        let win_tmp =
-            (win_data * ((1 as libc::c_longlong) << 31 as libc::c_int) as f32) as libc::c_longlong;
-        if win_tmp > 2147483647 as libc::c_int as libc::c_longlong {
-            *hann = 2147483647 as libc::c_int;
-        } else if win_tmp < (-(2147483647 as libc::c_int) - 1 as libc::c_int) as libc::c_longlong {
-            *hann = -(2147483647 as libc::c_int) - 1 as libc::c_int;
-        } else {
-            *hann = win_tmp as libc::c_int;
-        }
+        *hann = q31(win_data);
     }
 }

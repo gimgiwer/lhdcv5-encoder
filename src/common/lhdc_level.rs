@@ -46,7 +46,7 @@ impl LevelTable {
         if offset_idx > self.start {
             self.cache[offset_idx as usize] = 1.0f32 / math::power_of_2(self.calc(offset_idx));
         } else {
-            self.cache[offset_idx as usize] = 1.0f32 / (1_i32 << offset_idx) as f32;
+            self.cache[offset_idx as usize] = 1.0f32 / (1 << offset_idx) as f32;
         };
         self.cache[offset_idx as usize]
     }

@@ -12,97 +12,54 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::VecDeque;
+
 pub struct CircularBuffer {
-    idx: usize,
-    odx: usize,
-    s_len: usize,
-    r_len: usize,
-    max_len: usize,
-    // This is a weird accounting piece - while the get() API doesn't assume you fetch the whole
-    // buffer, this is zeroed after the only get() done in the codebase. put() increments it, and
-    // now returns it. It's essentially to record how many frames were stashed in the buffer to
-    // tell when to call get()
-    //
-    // Ideally, it shouldn't be in this data structure, but moving it would be later cleanup
-    item_cnt: usize,
-    cbuf: Box<[u8]>,
+    bytes: VecDeque<u8>,
+    limit: usize,
+    frames: usize,
 }
 
 impl CircularBuffer {
-    pub fn new(len: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         Self {
-            idx: 0,
-            odx: 0,
-            s_len: 0,
-            max_len: len,
-            r_len: len,
-            cbuf: std::iter::repeat_n(0, len).collect(),
-            item_cnt: 0,
+            bytes: VecDeque::with_capacity(limit),
+            limit,
+            frames: 0,
         }
     }
     pub fn reset(&mut self) {
-        self.idx = 0;
-        self.odx = 0;
-        self.s_len = 0;
-        self.r_len = self.max_len;
-        self.item_cnt = 0;
+        self.bytes.clear();
+        self.frames = 0;
     }
     pub fn item_count(&self) -> usize {
-        self.item_cnt
+        self.frames
     }
     pub fn len(&self) -> usize {
-        self.s_len
+        self.bytes.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.s_len == 0
+        self.bytes.is_empty()
     }
     pub fn empty_len(&self) -> usize {
-        self.r_len
+        self.limit - self.len()
     }
-    pub fn get(&mut self, mut buf: &mut [u8]) {
-        self.item_cnt = 0;
-        if buf.is_empty() || self.is_empty() {
-            return;
-        }
-        if buf.len() > self.len() {
-            buf = &mut buf[0..self.len()];
-        }
-        let mut t_len = buf.len();
-        let read_len = t_len;
-        let n = self.max_len - self.odx;
-        if n <= t_len {
-            buf[0..n].copy_from_slice(&self.cbuf[self.odx..]);
-            buf = &mut buf[n..];
-            t_len -= n;
-            self.odx = 0;
-        }
-        if t_len != 0 {
-            buf[0..t_len].copy_from_slice(&self.cbuf[self.odx..self.odx + t_len]);
-            self.odx += t_len;
-        }
-        self.s_len -= read_len;
-        self.r_len += read_len;
+
+    pub fn get(&mut self, out: &mut [u8]) {
+        let count = self.len().min(out.len());
+        let (head, tail) = self.bytes.as_slices();
+        let split = head.len().min(count);
+        out[..split].copy_from_slice(&head[..split]);
+        out[split..count].copy_from_slice(&tail[..count - split]);
+        self.bytes.drain(..count);
+        self.frames = 0;
     }
-    pub fn put(&mut self, mut buf: &[u8]) -> Option<usize> {
-        if buf.is_empty() || buf.len() > self.r_len {
+    pub fn put(&mut self, frame: &[u8]) -> Option<usize> {
+        if frame.is_empty() || frame.len() > self.empty_len() {
             return None;
         }
-        self.item_cnt += 1;
-        let mut t_len = buf.len();
-        let write_len = t_len;
-        let n = self.max_len - self.idx;
-        if n <= t_len {
-            self.cbuf[self.idx..].copy_from_slice(&buf[..n]);
-            buf = &buf[n..];
-            t_len -= n;
-            self.idx = 0;
-        }
-        if t_len != 0 {
-            self.cbuf[self.idx..self.idx + t_len].copy_from_slice(&buf[..t_len]);
-            self.idx += t_len;
-        }
-        self.s_len += write_len;
-        self.r_len -= write_len;
-        Some(self.item_cnt)
+        self.bytes.extend(frame.iter().copied());
+        self.frames += 1;
+        Some(self.frames)
     }
 }

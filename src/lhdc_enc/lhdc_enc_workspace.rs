@@ -19,23 +19,23 @@ use crate::lhdc_enc::lhdc_enc_freq_process::*;
 use crate::lhdc_enc::lhdc_enc_header::SegmentSettings;
 use crate::math::log_2;
 
-pub struct fdata_buffer_struct {
+pub struct QuantizationBuffers {
     pub fdata_q_quant: Box<[i32]>,
     pub fdata_q_quant_rem: Box<[i32]>,
     pub fdata_q_quant_bit_num: Box<[i32]>,
     pub fdata_q_quant_2_symbol: Box<[u32]>,
-    pub valid: libc::c_int,
-    pub symbol_flag: libc::c_int,
-    pub fdata_q_size: libc::c_int,
-    pub fdata_q_len: libc::c_int,
-    pub fdata_q_true_len: libc::c_int,
+    pub valid: i32,
+    pub symbol_flag: i32,
+    pub fdata_q_size: i32,
+    pub fdata_q_len: i32,
+    pub fdata_q_true_len: i32,
 }
 
 fn copybox<T: Copy>(v: T, count: usize) -> Box<[T]> {
     std::iter::repeat_n(v, count).collect()
 }
 
-impl fdata_buffer_struct {
+impl QuantizationBuffers {
     pub fn new(max_frame_size: usize, half_max_lossy_umem8_len: usize) -> Self {
         Self {
             fdata_q_quant: copybox(0, max_frame_size),
@@ -54,16 +54,16 @@ impl fdata_buffer_struct {
     }
 }
 
-pub struct fdata_enc_buffer_struct {
+pub struct FrameWorkspace {
     pub lossy_fdata_buf: Box<[i32]>,
-    pub lossy_fdata_ave: libc::c_int,
-    pub lossy_jump_adus_parameter: [libc::c_uchar; 31],
-    pub lossy_jump_adus_num: libc::c_int,
-    pub jump_level_top: libc::c_int,
-    pub level: fdata_buffer_struct,
+    pub lossy_fdata_ave: i32,
+    pub lossy_jump_adus_parameter: [u8; 31],
+    pub lossy_jump_adus_num: i32,
+    pub jump_level_top: i32,
+    pub level: QuantizationBuffers,
 }
 
-impl fdata_enc_buffer_struct {
+impl FrameWorkspace {
     fn count_calc(ms_max: usize, khz_max: usize, max_frame_size: usize) -> usize {
         let max_frame_size_10ms = khz_max * 100 / 10000;
         if ms_max == 50 && (khz_max == 48000 || khz_max == 96000 || khz_max == 192000) {
@@ -86,20 +86,20 @@ impl fdata_enc_buffer_struct {
             lossy_jump_adus_parameter: [0; 31],
             lossy_jump_adus_num: 0,
             jump_level_top: 0,
-            level: fdata_buffer_struct::new(max_frame_size, max_lossy_umem8_len / 2),
+            level: QuantizationBuffers::new(max_frame_size, max_lossy_umem8_len / 2),
         }
     }
 }
 
 #[derive(Copy, Clone)]
-pub struct fdata_ch_buffer_struct {
-    pub offset_size: libc::c_int,
+pub struct ChannelState {
+    pub offset_size: i32,
     pub prev_band_energy: [f32; 32],
     pub prev_total_energy: f32,
     pub has_prev_frame: bool,
 }
 
-impl Default for fdata_ch_buffer_struct {
+impl Default for ChannelState {
     fn default() -> Self {
         Self {
             offset_size: 0,
@@ -110,40 +110,40 @@ impl Default for fdata_ch_buffer_struct {
     }
 }
 
-pub struct fdata_all_buffer_struct {
-    pub khz_top: libc::c_int,
-    pub ms_top: libc::c_int,
-    pub pixel_num_top: libc::c_int,
-    pub lossy_symbol_size_top: libc::c_int,
-    pub freqency_ov_top: libc::c_int,
-    pub khz: libc::c_int,
-    pub resolution: libc::c_int,
-    pub ch_num: libc::c_int,
-    pub pixel_num: libc::c_int,
-    pub pixel_ov_num: libc::c_int,
-    pub ms: libc::c_int,
-    pub valid_num: libc::c_int,
-    pub fdata_quant_rem_data_size: libc::c_int,
-    pub fdata_quant_rem_data_size_top: libc::c_int,
-    pub header_data_size: libc::c_int,
-    pub frame_cnt: libc::c_int,
-    pub enc_pixel_size_byte: libc::c_int,
-    pub enc_pixel_size_bits: libc::c_int,
-    pub target_range: libc::c_int,
+pub struct EncoderWorkspace {
+    pub khz_top: i32,
+    pub ms_top: i32,
+    pub pixel_num_top: i32,
+    pub lossy_symbol_size_top: i32,
+    pub freqency_ov_top: i32,
+    pub khz: i32,
+    pub resolution: i32,
+    pub ch_num: i32,
+    pub pixel_num: i32,
+    pub pixel_ov_num: i32,
+    pub ms: i32,
+    pub valid_num: i32,
+    pub fdata_quant_rem_data_size: i32,
+    pub fdata_quant_rem_data_size_top: i32,
+    pub header_data_size: i32,
+    pub frame_cnt: i32,
+    pub enc_pixel_size_byte: i32,
+    pub enc_pixel_size_bits: i32,
+    pub target_range: i32,
     pub level_table: LevelTable,
     pub segment_setting: SegmentSettings,
-    pub segment_cutoff: libc::c_int,
+    pub segment_cutoff: i32,
     pub frequency_mem: Top,
-    pub fdata_ch_buffer: [fdata_ch_buffer_struct; 2],
-    pub fdata_enc_buffer: fdata_enc_buffer_struct,
-    pub frame_count: libc::c_int,
+    pub fdata_ch_buffer: [ChannelState; 2],
+    pub fdata_enc_buffer: FrameWorkspace,
+    pub frame_count: i32,
     pub init_fq_tbl_01: [u32; 3],
     pub init_fq_tbl_02: [u32; 3],
-    pub power_of_2_tbl: [libc::c_int; 161],
-    pub logarithm_by_2_tbl: [libc::c_uint; 64],
+    pub power_of_2_tbl: [i32; 161],
+    pub logarithm_by_2_tbl: [u32; 64],
 }
 
-impl fdata_all_buffer_struct {
+impl EncoderWorkspace {
     pub fn new(
         khz_top: i32,
         ms_top: i32,
@@ -159,14 +159,14 @@ impl fdata_all_buffer_struct {
             pixel_num_top: max_frame_size,
             lossy_symbol_size_top: max_lossy_umem8_len,
             freqency_ov_top: max_freq_repeating,
-            fdata_ch_buffer: [fdata_ch_buffer_struct::default(); 2],
+            fdata_ch_buffer: [ChannelState::default(); 2],
             frequency_mem: Top::new(
                 max_frame_size as usize,
                 max_freq_repeating as usize,
                 //TODO(b/454096420) max_ch
                 2,
             ),
-            fdata_enc_buffer: fdata_enc_buffer_struct::new(
+            fdata_enc_buffer: FrameWorkspace::new(
                 ms_max,
                 khz_max,
                 max_frame_size as usize,
@@ -233,11 +233,8 @@ impl fdata_all_buffer_struct {
             ch_buf.prev_total_energy = 0.0;
             ch_buf.has_prev_frame = false;
         }
-        self.frequency_mem.reset(
-            self.pixel_num * 2,
-            self.pixel_ov_num,
-            31 as libc::c_int - self.resolution,
-        );
+        self.frequency_mem
+            .reset(self.pixel_num * 2, self.pixel_ov_num, 31 - self.resolution);
 
         if result != 0 {
             return result;
@@ -247,8 +244,14 @@ impl fdata_all_buffer_struct {
     }
 }
 
-pub type lhdc_enc_error = libc::c_int;
+pub type lhdc_enc_error = i32;
 pub const LHDC_ENC_ERROR: lhdc_enc_error = -1;
 pub const LHDC_ENC_OK: lhdc_enc_error = 0;
-pub type lhdc_enc_workspace_mode_options = libc::c_uint;
+pub type lhdc_enc_workspace_mode_options = u32;
 pub const LHDC_ENC_MODE_OPTION_0: lhdc_enc_workspace_mode_options = 0;
+
+// Keep existing Rust imports working.
+pub use ChannelState as fdata_ch_buffer_struct;
+pub use EncoderWorkspace as fdata_all_buffer_struct;
+pub use FrameWorkspace as fdata_enc_buffer_struct;
+pub use QuantizationBuffers as fdata_buffer_struct;

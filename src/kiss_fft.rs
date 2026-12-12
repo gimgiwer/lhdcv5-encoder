@@ -344,101 +344,36 @@ fn kf_bfly5(f_out: &mut [Complex], fstride: usize, st: &mut State, m: usize) {
     }
 }
 
-fn kf_work_120(f_out: &mut [Complex], f: &[Complex], st: &mut State) {
-    let mut counter_0: libc::c_int = 0 as libc::c_int;
-    let mut counter_1: libc::c_int = 0 as libc::c_int;
-    let mut counter_2: libc::c_int = 0 as libc::c_int;
-    for i in 0..24 {
-        let f_tmp = &f[FREQUENCY_OFFSET_120[i] as usize..];
-        f_out[i * 5] = f_tmp[0];
-        f_out[i * 5 + 1] = f_tmp[24];
-        f_out[i * 5 + 2] = f_tmp[48];
-        f_out[i * 5 + 3] = f_tmp[72];
-        f_out[i * 5 + 4] = f_tmp[96];
-        kf_bfly5(&mut f_out[i * 5..], 24, st, 1);
-        counter_0 += 1;
-        if counter_0 == 3 as libc::c_int {
-            kf_bfly3(&mut f_out[(i - 2) * 5..], 8, st, 5);
-            counter_1 += 1;
-            counter_0 = 0 as libc::c_int;
+// Each stage combines independent groups. Preserve the fixed-point scaling order.
+fn fft_stages<const N: usize>(
+    output: &mut [Complex],
+    input: &[Complex],
+    st: &mut State,
+    offsets: &[u8; N],
+) {
+    let output = &mut output[..5 * N];
+    for (group, &offset) in output.chunks_exact_mut(5).zip(offsets) {
+        for (k, slot) in group.iter_mut().enumerate() {
+            *slot = input[usize::from(offset) + k * N];
         }
-        if counter_1 == 2 as libc::c_int {
-            kf_bfly2(
-                &mut f_out[(i - 5) * 5..],
-                4 as libc::c_int as usize,
-                st,
-                15 as libc::c_int,
-            );
-            counter_2 += 1;
-            counter_1 = 0 as libc::c_int;
-        }
-        if counter_2 == 4 as libc::c_int {
-            kf_bfly4(&mut f_out[(i - 23) * 5..], 1, st, 30);
-        }
+        kf_bfly5(group, N, st, 1);
     }
-}
-
-fn kf_work_240(f_out: &mut [Complex], f: &[Complex], st: &mut State) {
-    let mut counter_0: libc::c_int = 0 as libc::c_int;
-    let mut counter_1: libc::c_int = 0 as libc::c_int;
-    let mut counter_2: libc::c_int = 0 as libc::c_int;
-    for i in 0..48 {
-        let f_tmp = &f[FREQUENCY_OFFSET_240[i] as usize..];
-        f_out[i * 5] = f_tmp[0];
-        f_out[i * 5 + 1] = f_tmp[48];
-        f_out[i * 5 + 2] = f_tmp[96];
-        f_out[i * 5 + 3] = f_tmp[144];
-        f_out[i * 5 + 4] = f_tmp[192];
-        kf_bfly5(&mut f_out[i * 5..], 48, st, 1);
-        counter_0 += 1;
-        if counter_0 == 3 as libc::c_int {
-            kf_bfly3(&mut f_out[(i + 1) * 5 - 15..], 16, st, 5);
-            counter_1 += 1;
-            counter_0 = 0 as libc::c_int;
-        }
-        if counter_1 == 4 as libc::c_int {
-            kf_bfly4(&mut f_out[(i + 1) * 5 - 60..], 4, st, 15);
-            counter_2 += 1;
-            counter_1 = 0 as libc::c_int;
-        }
-        if counter_2 == 4 as libc::c_int {
-            kf_bfly4(&mut f_out[(i + 1) * 5 - 240..], 1, st, 60);
-        }
+    for group in output.chunks_exact_mut(15) {
+        kf_bfly3(group, N / 3, st, 5);
     }
-}
-
-fn kf_work_480(f_out: &mut [Complex], f: &[Complex], st: &mut State) {
-    let mut counter_0: libc::c_int = 0 as libc::c_int;
-    let mut counter_1: libc::c_int = 0 as libc::c_int;
-    let mut counter_2: libc::c_int = 0 as libc::c_int;
-    let mut counter_3: libc::c_int = 0 as libc::c_int;
-    for i in 0..96 {
-        let f_tmp = &f[FREQUENCY_OFFSET_480[i] as usize..];
-        f_out[i * 5] = f_tmp[0];
-        f_out[i * 5 + 1] = f_tmp[96];
-        f_out[i * 5 + 2] = f_tmp[192];
-        f_out[i * 5 + 3] = f_tmp[288];
-        f_out[i * 5 + 4] = f_tmp[384];
-        kf_bfly5(&mut f_out[(i + 1) * 5 - 5..], 96, st, 1);
-        counter_0 += 1;
-        if counter_0 == 3 as libc::c_int {
-            kf_bfly3(&mut f_out[(i + 1) * 5 - 15..], 32, st, 5);
-            counter_1 += 1;
-            counter_0 = 0 as libc::c_int;
+    let mut width = 15;
+    if N == 24 || N == 96 {
+        for group in output.chunks_exact_mut(30) {
+            kf_bfly2(group, N / 6, st, 15);
         }
-        if counter_1 == 2 as libc::c_int {
-            kf_bfly2(&mut f_out[(i + 1) * 5 - 30..], 16, st, 15);
-            counter_2 += 1;
-            counter_1 = 0 as libc::c_int;
+        width = 30;
+    }
+    while width < output.len() {
+        let stride = output.len() / (4 * width);
+        for group in output.chunks_exact_mut(4 * width) {
+            kf_bfly4(group, stride, st, width);
         }
-        if counter_2 == 4 as libc::c_int {
-            kf_bfly4(&mut f_out[(i + 1) * 5 - 120..], 4, st, 30);
-            counter_3 += 1;
-            counter_2 = 0 as libc::c_int;
-        }
-        if counter_3 == 4 as libc::c_int {
-            kf_bfly4(&mut f_out[(i + 1) * 5 - 480..], 1, st, 120);
-        }
+        width *= 4;
     }
 }
 
@@ -493,13 +428,13 @@ fn kf_factor(mut n: i32, facbuf: &mut [i32]) {
 pub fn lhdc_fft(cfg: &mut State, f_in: &[Complex], f_out: &mut [Complex]) {
     match cfg.nfft {
         120 => {
-            kf_work_120(f_out, f_in, cfg);
+            fft_stages(f_out, f_in, cfg, &FREQUENCY_OFFSET_120);
         }
         240 => {
-            kf_work_240(f_out, f_in, cfg);
+            fft_stages(f_out, f_in, cfg, &FREQUENCY_OFFSET_240);
         }
         480 => {
-            kf_work_480(f_out, f_in, cfg);
+            fft_stages(f_out, f_in, cfg, &FREQUENCY_OFFSET_480);
         }
         _ => {}
     };

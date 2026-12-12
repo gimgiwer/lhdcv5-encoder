@@ -15,7 +15,7 @@
 use crate::arith;
 use crate::lhdc_api::lhdc_api_internal::LHDC_ENC_MODE_OPTION_0;
 use crate::lhdc_enc::lhdc_enc_header::{Header, VERSION_INDEX};
-use crate::lhdc_enc::lhdc_enc_workspace::fdata_all_buffer_struct;
+use crate::lhdc_enc::lhdc_enc_workspace::EncoderWorkspace;
 use crate::lhdc_enc::lossless::{LosslessEncoder, MAX_CH_BYTES};
 use crate::lhdc_enc::perceptual::PerceptualWorkspace;
 use thiserror::Error;
@@ -29,7 +29,7 @@ pub struct Context {
     pub max_lossy_umem8_len: usize,
     pub max_frequency_repeating: usize,
     pub hdr_s: Header,
-    pub ebuffer: fdata_all_buffer_struct,
+    pub ebuffer: EncoderWorkspace,
     pub enc_arith_s: arith::EncoderBase,
     pub perceptual_ws: PerceptualWorkspace,
     pub encoded_data_ch0: [u32; ENCODED_CH_WORDS],
@@ -73,7 +73,7 @@ impl Context {
     pub fn hdr_s(&mut self) -> &mut Header {
         &mut self.hdr_s
     }
-    pub fn ebuffer(&mut self) -> &mut fdata_all_buffer_struct {
+    pub fn ebuffer(&mut self) -> &mut EncoderWorkspace {
         &mut self.ebuffer
     }
     pub fn encoded_data_ch0(&mut self) -> &mut [u32; ENCODED_CH_WORDS] {
@@ -123,7 +123,7 @@ impl Context {
             max_lossy_umem8_len,
             max_frequency_repeating,
             hdr_s: Default::default(),
-            ebuffer: fdata_all_buffer_struct::new(
+            ebuffer: EncoderWorkspace::new(
                 khz_max as i32,
                 ms_max as i32,
                 max_frame_size as i32,

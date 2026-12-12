@@ -582,7 +582,7 @@ impl Parameters {
             self.bits_per_sample as i32,
             sampling_freq as i32,
             frame_duration as i32,
-            self.target_bitrate_bps as libc::c_int,
+            self.target_bitrate_bps as i32,
             &mut self.lhdc_enc,
         )?;
         lhdc_enc_get_samples_per_frame(&mut samples_per_frame, &mut self.lhdc_enc);
@@ -1013,7 +1013,7 @@ pub fn lhdcv5_encoder_encode(
             recalc_fpp = true;
         }
         if lhdc.update_frame_info {
-            lhdc_enc_set_bitrate(lhdc.target_bitrate_bps as libc::c_int, &mut lhdc.lhdc_enc)?;
+            lhdc_enc_set_bitrate(lhdc.target_bitrate_bps as i32, &mut lhdc.lhdc_enc)?;
             lhdc.refresh_frame_size()?;
             recalc_fpp = true;
         }
@@ -1045,9 +1045,8 @@ pub fn lhdcv5_encoder_encode(
         .wrapping_mul(ch_num)
         .wrapping_mul(lhdc.bits_per_sample)
         .wrapping_div(8);
-    let bytes_per_frame = (samples_per_frame.wrapping_mul(ch_num) as libc::c_ulong)
-        .wrapping_mul(::core::mem::size_of::<i32>() as libc::c_ulong)
-        as u32;
+    let bytes_per_frame = (samples_per_frame.wrapping_mul(ch_num) as usize)
+        .wrapping_mul(::core::mem::size_of::<i32>()) as u32;
     if in_0.len() < bytes_per_frame_in as _
         || lhdc.enc_in_buf.len() * std::mem::size_of::<i32>() < bytes_per_frame as usize
     {

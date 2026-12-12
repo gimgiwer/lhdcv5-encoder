@@ -13,21 +13,19 @@
 // limitations under the License.
 
 use crate::enc::context::Context;
-use crate::lhdc_enc::lhdc_enc_workspace::*;
-use zerocopy::IntoBytes;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SegmentSettings {
     pub drity_bit_adding: f32,
-    pub segment_num_inv: libc::c_int,
-    pub segment_scale_jump: libc::c_int,
-    pub segment_scale_level: libc::c_int,
-    pub codeing_step_0: libc::c_int,
+    pub segment_num_inv: i32,
+    pub segment_scale_jump: i32,
+    pub segment_scale_level: i32,
+    pub codeing_step_0: i32,
     pub segment_num: usize,
-    pub arith_init_0: libc::c_int,
-    pub arith_init_1: libc::c_int,
+    pub arith_init_0: i32,
+    pub arith_init_1: i32,
     pub segment_offset: [usize; 34],
-    pub segment_scale: [libc::c_int; 34],
+    pub segment_scale: [i32; 34],
 }
 
 impl std::default::Default for SegmentSettings {
@@ -184,7 +182,7 @@ impl SegmentSettings {
     }
 }
 
-pub type HeaderInfoIndex = libc::c_uint;
+pub type HeaderInfoIndex = u32;
 pub const ALL_HEADER_INFO_NUM: HeaderInfoIndex = 6;
 pub const META_INDEX: HeaderInfoIndex = 5;
 pub const LARC_INDEX: HeaderInfoIndex = 4;
@@ -195,11 +193,11 @@ pub const ENC_SIZE_INDEX: HeaderInfoIndex = 0;
 
 #[derive(Copy, Clone, Default)]
 pub struct Header {
-    pub info: libc::c_ushort,
-    pub ext_data: [libc::c_uchar; 10],
-    pub enc_frm_len_provided: libc::c_int,
-    pub enc_frm_len_need_update: libc::c_uchar,
-    pub meta_data_loop_count: libc::c_int,
+    pub info: u16,
+    pub ext_data: [u8; 10],
+    pub enc_frm_len_provided: i32,
+    pub enc_frm_len_need_update: u8,
+    pub meta_data_loop_count: i32,
 }
 
 impl Header {
@@ -211,19 +209,19 @@ impl Header {
     }
 }
 
-static HEADER_INFO_MAX: [libc::c_ushort; 6] = [0x3ff, 0xc00, 0x1000, 0x2000, 0x4000, 0x8000];
-static HEADER_INFO_OFFSETS: [libc::c_int; 6] = [0, 10, 12, 13, 14, 15];
+static HEADER_INFO_MAX: [u16; 6] = [0x3ff, 0xc00, 0x1000, 0x2000, 0x4000, 0x8000];
+static HEADER_INFO_OFFSETS: [i32; 6] = [0, 10, 12, 13, 14, 15];
 
 #[inline]
-fn set_hdr_info(hdr_info: &mut libc::c_ushort, index: HeaderInfoIndex, value: libc::c_int) {
-    let mask = HEADER_INFO_MAX[index as usize] as libc::c_int;
+fn set_hdr_info(hdr_info: &mut u16, index: HeaderInfoIndex, value: i32) {
+    let mask = HEADER_INFO_MAX[index as usize] as i32;
     let offset = HEADER_INFO_OFFSETS[index as usize];
-    *hdr_info = ((*hdr_info as libc::c_int & !mask) | ((value << offset) & mask)) as libc::c_ushort;
+    *hdr_info = ((*hdr_info as i32 & !mask) | ((value << offset) & mask)) as u16;
 }
 
 #[inline]
-fn get_hdr_info(hdr_info: &u16, index: HeaderInfoIndex) -> libc::c_int {
-    (*hdr_info as libc::c_int & HEADER_INFO_MAX[index as usize] as libc::c_int)
+fn get_hdr_info(hdr_info: &u16, index: HeaderInfoIndex) -> i32 {
+    (*hdr_info as i32 & HEADER_INFO_MAX[index as usize] as i32)
         >> HEADER_INFO_OFFSETS[index as usize]
 }
 
@@ -232,14 +230,11 @@ pub fn enc_process_header(
     _ch: i32,
     enc_frm_len_usable: &mut i32,
     encoded_frame: &mut [u8],
-) -> libc::c_int {
-    let mut hdr_size: libc::c_int = 0;
+) -> i32 {
     *enc_frm_len_usable = hdr.enc_frm_len_provided;
     set_hdr_info(&mut hdr.info, ENC_SIZE_INDEX, *enc_frm_len_usable);
-    encoded_frame[0] = hdr.info.as_bytes()[0];
-    encoded_frame[1] = hdr.info.as_bytes()[1];
-    hdr_size += 2 as libc::c_int;
-    hdr_size
+    encoded_frame[..2].copy_from_slice(&hdr.info.to_le_bytes());
+    2
 }
 
 /// Packs a 13-bit per-channel frame length into the v2 header (`[9:0]` + `[14:12]`),
@@ -249,7 +244,7 @@ pub fn enc_process_header_v2(
     _ch: i32,
     enc_frm_len_usable: &mut i32,
     encoded_frame: &mut [u8],
-) -> libc::c_int {
+) -> i32 {
     *enc_frm_len_usable = hdr.enc_frm_len_provided;
     enc_modify_enc_frm_len_header_v2(hdr, *enc_frm_len_usable, encoded_frame);
     2
@@ -270,10 +265,6 @@ pub fn enc_modify_enc_frm_len_header_v2(
     hdr.info = info_v2 & 0x8fff;
 }
 
-pub fn lhdc_enc_get_encoded_frame_size(encoded_frame_size: &mut libc::c_int, ctx: &mut Context) {
-    let mut extra_bytes: libc::c_int = 0;
-    let enc_frm_len_provided = ctx.hdr_s().enc_frm_len_provided;
-    let ecb: &mut fdata_all_buffer_struct = ctx.ebuffer();
-    extra_bytes += 2 as libc::c_int;
-    *encoded_frame_size = extra_bytes + ecb.ch_num * enc_frm_len_provided;
+pub fn lhdc_enc_get_encoded_frame_size(encoded_frame_size: &mut i32, ctx: &mut Context) {
+    *encoded_frame_size = 2 + ctx.ebuffer.ch_num * ctx.hdr_s.enc_frm_len_provided;
 }

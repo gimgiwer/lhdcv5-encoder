@@ -4,7 +4,7 @@
 use crate::arith;
 use crate::bits::output::BitOutputter;
 use crate::lhdc_enc::lhdc_enc_header::SegmentSettings;
-use crate::lhdc_enc::lhdc_enc_workspace::{fdata_all_buffer_struct, fdata_ch_buffer_struct};
+use crate::lhdc_enc::lhdc_enc_workspace::{ChannelState, EncoderWorkspace};
 use crate::lhdc_enc::lossless::MAX_CH_BYTES;
 use crate::math::{div, div_round, log_2};
 
@@ -365,7 +365,7 @@ fn measure_band_energies_and_sfm(
 fn compute_bark_masking(
     ws: &PerceptualWorkspace,
     feat: &BandFeatures,
-    ch_state: &mut fdata_ch_buffer_struct,
+    ch_state: &mut ChannelState,
     out_t_final_db: &mut [f32; MAX_BANDS],
 ) {
     const SPL_REF: f32 = 96.0;
@@ -528,7 +528,7 @@ fn compute_perceptual_target(
     raw_mdct: &[i32],
     pixel_num: usize,
     bpb: f32,
-    ch_state: &mut fdata_ch_buffer_struct,
+    ch_state: &mut ChannelState,
 ) -> PerceptualTargets {
     if ws.active_bands == 0 {
         return PerceptualTargets {
@@ -912,7 +912,7 @@ fn fixed_power2_for_sft(power_of_2_tbl: &[i32; 161], sft: i32) -> i32 {
 /// for both 16-bit and 24-bit streams. Returns `None` if even `offset_size == 511`
 /// exceeds the 24-bit decoder `reserved_bits` bound.
 fn apply_shift_and_jump_level_top(
-    ebuffer: &mut fdata_all_buffer_struct,
+    ebuffer: &mut EncoderWorkspace,
     raw_mdct: &[i32],
     data_sft: &[i32],
     shifted_mdct: &mut [i32],
@@ -963,7 +963,7 @@ fn apply_shift_and_jump_level_top(
 }
 
 /// Returns base even cutoff from `segment_cutoff` clamped to `pixel_num`.
-fn dynamic_cutoff(ebuffer: &fdata_all_buffer_struct) -> usize {
+fn dynamic_cutoff(ebuffer: &EncoderWorkspace) -> usize {
     let base_cutoff = (ebuffer.segment_cutoff as usize).min(ebuffer.pixel_num as usize);
     (base_cutoff & !1).max(4)
 }
@@ -1104,7 +1104,7 @@ struct MeasuredRate {
 #[allow(clippy::too_many_arguments)]
 fn measure_lossy_channel_bits(
     ws: &mut PerceptualWorkspace,
-    ebuffer: &fdata_all_buffer_struct,
+    ebuffer: &EncoderWorkspace,
     enc_arith_base: &mut arith::EncoderBase,
     cutoff: usize,
     valid: usize,
@@ -1183,7 +1183,7 @@ fn measure_lossy_channel_bits(
 #[allow(clippy::too_many_arguments)]
 fn find_best_entropy_params(
     ws: &mut PerceptualWorkspace,
-    ebuffer: &fdata_all_buffer_struct,
+    ebuffer: &EncoderWorkspace,
     enc_arith_base: &mut arith::EncoderBase,
     cutoff: usize,
     valid: usize,
@@ -1268,7 +1268,7 @@ struct WinnerParams {
 /// that fits within `enc_pixel_size_bits` at `cutoff`.
 fn bisect_offset_size(
     ws: &mut PerceptualWorkspace,
-    ebuffer: &mut fdata_all_buffer_struct,
+    ebuffer: &mut EncoderWorkspace,
     enc_arith_s: &mut arith::EncoderBase,
     lo_off: i32,
     cutoff: usize,
@@ -1322,7 +1322,7 @@ fn bisect_offset_size(
 /// `init_bn_wire` refinement, avoiding duplicate evaluation when at `jump_level_top`.
 fn refine_winning_offset(
     ws: &mut PerceptualWorkspace,
-    ebuffer: &mut fdata_all_buffer_struct,
+    ebuffer: &mut EncoderWorkspace,
     enc_arith_s: &mut arith::EncoderBase,
     jump_level_top: i32,
     pixel_num: usize,
@@ -1373,7 +1373,7 @@ fn refine_winning_offset(
 /// the channel bitstream via `pack_fn`.
 fn write_quant_state_and_pack<F>(
     ws: &mut PerceptualWorkspace,
-    ebuffer: &mut fdata_all_buffer_struct,
+    ebuffer: &mut EncoderWorkspace,
     enc_arith_s: &mut arith::EncoderBase,
     data_l_out: &mut [u32],
     channel: usize,
@@ -1381,7 +1381,7 @@ fn write_quant_state_and_pack<F>(
     pack_fn: F,
 ) -> i32
 where
-    F: FnOnce(&mut fdata_all_buffer_struct, &mut arith::EncoderBase, &mut BitOutputter, i32) -> i32,
+    F: FnOnce(&mut EncoderWorkspace, &mut arith::EncoderBase, &mut BitOutputter, i32) -> i32,
 {
     let pixel_num = ebuffer.pixel_num as usize;
     let lvl = ebuffer.level_table.level(win.offset_size);
@@ -1445,14 +1445,14 @@ where
 /// encoded byte count written into `data_l_out` (or `-1` on encoder failure).
 pub fn encode_lossy_channel_perceptual<F>(
     ws: &mut PerceptualWorkspace,
-    ebuffer: &mut fdata_all_buffer_struct,
+    ebuffer: &mut EncoderWorkspace,
     enc_arith_s: &mut arith::EncoderBase,
     data_l_out: &mut [u32],
     channel: usize,
     pack_fn: F,
 ) -> i32
 where
-    F: FnOnce(&mut fdata_all_buffer_struct, &mut arith::EncoderBase, &mut BitOutputter, i32) -> i32,
+    F: FnOnce(&mut EncoderWorkspace, &mut arith::EncoderBase, &mut BitOutputter, i32) -> i32,
 {
     let pixel_num = ebuffer.pixel_num as usize;
     let khz = ebuffer.khz;
@@ -1547,7 +1547,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lhdc_enc::lhdc_enc_workspace::fdata_all_buffer_struct;
+    use crate::lhdc_enc::lhdc_enc_workspace::EncoderWorkspace;
 
     #[test]
     fn moving_average_exact_matches_boundary_taps() {
@@ -1565,7 +1565,7 @@ mod tests {
 
     #[test]
     fn decode_adm_envelope_clamps_and_handles_sentinel() {
-        let mut ebuf = fdata_all_buffer_struct::new(48000, 50, 240, 960, 48);
+        let mut ebuf = EncoderWorkspace::new(48000, 50, 240, 960, 48);
         assert_eq!(ebuf.reset(50, 48000, 16, 2, 125), 0);
         let seg = &ebuf.segment_setting;
         let jump = [0u8; MAX_BANDS];
@@ -1585,7 +1585,7 @@ mod tests {
 
     #[test]
     fn beam_search_adm_stays_within_safe_shift_and_beats_or_ties_stock() {
-        let mut ebuf = fdata_all_buffer_struct::new(48000, 50, 240, 960, 48);
+        let mut ebuf = EncoderWorkspace::new(48000, 50, 240, 960, 48);
         assert_eq!(ebuf.reset(50, 48000, 24, 2, 312), 0);
         let seg = &ebuf.segment_setting;
         let active = 28;
@@ -1659,7 +1659,7 @@ mod tests {
 
     #[test]
     fn jump_level_top_bounds_quantized_magnitude_to_24_bits() {
-        let mut ebuf = fdata_all_buffer_struct::new(96000, 50, 480, 1920, 96);
+        let mut ebuf = EncoderWorkspace::new(96000, 50, 480, 1920, 96);
         assert_eq!(ebuf.reset(50, 96000, 24, 2, 312), 0);
         let pixel_num = ebuf.pixel_num as usize;
         let bin1 = ebuf.segment_setting.segment_offset[1];
@@ -1761,7 +1761,7 @@ mod tests {
         ];
         for (khz, frm_bytes) in configs {
             let mut ebuf =
-                fdata_all_buffer_struct::new(khz, 50, khz * 5 / 1000, khz * 10 / 500, khz / 500);
+                EncoderWorkspace::new(khz, 50, khz * 5 / 1000, khz * 10 / 500, khz / 500);
             assert_eq!(ebuf.reset(50, khz, 24, 2, frm_bytes), 0);
             let n = ebuf.pixel_num as usize;
 
@@ -1797,7 +1797,7 @@ mod tests {
 
     #[test]
     fn configure_invalidates_cache_on_segment_table_change() {
-        let mut ebuf = fdata_all_buffer_struct::new(48000, 50, 240, 4800, 48);
+        let mut ebuf = EncoderWorkspace::new(48000, 50, 240, 4800, 48);
         let mut ws = PerceptualWorkspace::new(240, 4800);
         // 192 kbps stereo -> 60 B/ch -> SEGMENT_RATE_480 (seg_num = 32)
         assert_eq!(ebuf.reset(50, 48000, 16, 2, 60), 0);
@@ -1822,7 +1822,7 @@ mod tests {
 
     #[test]
     fn quantize_shifted_bins_nz_count_matches_actual_nonzero_at_high_offset() {
-        let mut ebuf = fdata_all_buffer_struct::new(48000, 50, 240, 960, 48);
+        let mut ebuf = EncoderWorkspace::new(48000, 50, 240, 960, 48);
         assert_eq!(ebuf.reset(50, 48000, 16, 2, 50), 0);
         let level = ebuf.level_table.level(505);
         let thresh_x2 = (1.0f32 / level) as i64;

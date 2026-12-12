@@ -528,7 +528,7 @@ pub unsafe extern "C" fn lhdcv5BT_init_encoder_ex(
 #[no_mangle]
 pub unsafe extern "C" fn lhdcv5BT_encode(
     handle: HANDLE_LHDC_BT,
-    p_in_pcm: *const libc::c_void,
+    p_in_pcm: *const std::ffi::c_void,
     pcm_bytes: u32,
     p_out_buf: *mut u8,
     out_buf_bytes: u32,
@@ -730,7 +730,7 @@ pub unsafe extern "C" fn lhdcv5BT_set_ext_func_state(
     handle: HANDLE_LHDC_BT,
     _ext_func: u32,
     _enabled: u32,
-    _para: *mut libc::c_void,
+    _para: *mut std::ffi::c_void,
     _para_len: u32,
 ) -> STATUS_LHDC_BT {
     if unsafe { ctx_ref(handle) }.is_err() {
