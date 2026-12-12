@@ -195,6 +195,7 @@ pub fn lhdc_enc_lossy_frame_length_program(
         .level_table
         .init(enc_pixel_size_byte, fdata_all_buffer.resolution, khz, ms);
     let bit_rate = enc_pixel_size_byte * 8_i32 * 10000 as libc::c_int / fdata_all_buffer.ms;
+    let old = fdata_all_buffer.segment_setting;
     if !fdata_all_buffer.segment_setting.init(calc_segment_value(
         khz,
         ms,
@@ -203,6 +204,15 @@ pub fn lhdc_enc_lossy_frame_length_program(
     ) as usize)
     {
         return -1_i32;
+    }
+    // A band index can cover different frequencies after a bitrate change.
+    let new = &fdata_all_buffer.segment_setting;
+    for i in 0..new.segment_num {
+        if i >= old.segment_num || old.segment_offset[i..=i + 1] != new.segment_offset[i..=i + 1] {
+            for ch in &mut fdata_all_buffer.fdata_ch_buffer {
+                ch.prev_band_energy[i] = -120.0;
+            }
+        }
     }
     let read_table1 = init_frequency_table(0_i32);
     let read_table2 = init_frequency_table(1_i32);

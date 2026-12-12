@@ -1641,3 +1641,29 @@ fn lossy_decoder_rejects_malformed_pass2_and_nonzero_tail_padding() {
         "unexpected escape-chunk error: {err_escape}"
     );
 }
+
+#[test]
+fn post_masking_follows_frequency_bands_across_bitrate_changes() {
+    let mut ctx = EncContext::new(2, 48000, 50, 0).unwrap();
+    lhdc_enc_init(2, 24, 48000, 50, 192_000, &mut ctx).unwrap();
+    for rate in [192_000, 256_000, 128_000, 192_000] {
+        let old = ctx.ebuffer.segment_setting;
+        for ch in &mut ctx.ebuffer.fdata_ch_buffer {
+            ch.has_prev_frame = true;
+            ch.prev_band_energy.fill(42.0);
+        }
+        lhdc_enc_set_bitrate(rate, &mut ctx).unwrap();
+        let new = &ctx.ebuffer.segment_setting;
+        for ch in &ctx.ebuffer.fdata_ch_buffer {
+            for i in 0..new.segment_num {
+                let same = i < old.segment_num
+                    && old.segment_offset[i..=i + 1] == new.segment_offset[i..=i + 1];
+                assert_eq!(
+                    ch.prev_band_energy[i],
+                    if same { 42.0 } else { -120.0 },
+                    "rate={rate} band={i}"
+                );
+            }
+        }
+    }
+}
