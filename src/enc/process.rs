@@ -22,7 +22,7 @@ use crate::lhdc_enc::lhdc_enc_header::{
 use crate::lhdc_enc::lhdc_enc_workspace::*;
 use crate::lhdc_enc::lossless::{CompressionEffort, LosslessConfig, LosslessEncoder, MAX_CH_BYTES};
 use crate::lhdc_enc::perceptual::{
-    cal_avg_eng, encode_lossy_channel_perceptual, PerceptualWorkspace,
+    cal_avg_eng, encode_with_attack, has_isolated_attack, PerceptualWorkspace,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -407,13 +407,17 @@ fn encode_lossy_channel(
     enc_arith_s: &mut arith::EncoderBase,
     data_l_out: &mut [u32],
     channel: usize,
+    pcm: &[i32],
 ) -> i32 {
-    encode_lossy_channel_perceptual(
+    // Lower budgets need the full masking curve to preserve audible detail.
+    let attack = fdata_all_buffer.enc_pixel_size_byte >= 80 && has_isolated_attack(pcm);
+    encode_with_attack(
         ws,
         fdata_all_buffer,
         enc_arith_s,
         data_l_out,
         channel,
+        attack,
         lhdc_enc_lossy_nbyte_out_pack,
     )
 }
@@ -440,6 +444,7 @@ pub fn lhdc_enc_top(
             &mut ctx.enc_arith_s,
             out_words,
             channel,
+            ch_pcm,
         );
         if channel == 0 {
             *data_l_out_size = written;
@@ -663,6 +668,7 @@ pub fn lhdc_enc_encode(
                 &mut ctx.enc_arith_s,
                 ch_words,
                 ch,
+                ch_pcm,
             ) < 0
             {
                 *output_frame_size = 0;
@@ -711,6 +717,7 @@ pub fn lhdc_enc_encode(
                         &mut ctx.enc_arith_s,
                         ch_words,
                         ch,
+                        &input_buffer_top[pixel_num * ch..pixel_num * (ch + 1)],
                     ) < 0
                     {
                         *output_frame_size = 0;

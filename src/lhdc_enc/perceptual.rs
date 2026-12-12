@@ -28,6 +28,34 @@ pub static JUMP_TABLE: [i32; 64] = [
     2662, 2829, 3002, 3187, 3386, 3603, 3840, 4096,
 ];
 
+pub(crate) fn has_isolated_attack(pcm: &[i32]) -> bool {
+    if pcm.len() < 8 {
+        return false;
+    }
+    // A bass note can hide a sharp onset in the full-band energy.
+    // Require a quiet lead-in too, so tonal beats keep their normal shaping.
+    let mut last = pcm[0];
+    let mut peak_diff = 0.0_f64;
+    let mut peak_power = 0.0_f64;
+    pcm.chunks_exact(pcm.len() / 8)
+        .enumerate()
+        .any(|(i, block)| {
+            let mut diff = 0.0;
+            let mut power = 0.0;
+            for &sample in block {
+                let x = f64::from(sample);
+                let d = x - f64::from(last);
+                diff += d * d;
+                power += x * x;
+                last = sample;
+            }
+            let attack = i > 0 && diff > peak_diff * 256.0 && power > peak_power * 4096.0;
+            peak_diff = peak_diff.max(diff);
+            peak_power = peak_power.max(power);
+            attack
+        })
+}
+
 /// Preallocated scratch buffers and cached Bark/ATH tables for zero-allocation
 /// per-frame lossy encoding.
 pub struct PerceptualWorkspace {
@@ -1454,6 +1482,29 @@ pub fn encode_lossy_channel_perceptual<F>(
 where
     F: FnOnce(&mut EncoderWorkspace, &mut arith::EncoderBase, &mut BitOutputter, i32) -> i32,
 {
+    encode_with_attack(
+        ws,
+        ebuffer,
+        enc_arith_s,
+        data_l_out,
+        channel,
+        false,
+        pack_fn,
+    )
+}
+
+pub(crate) fn encode_with_attack<F>(
+    ws: &mut PerceptualWorkspace,
+    ebuffer: &mut EncoderWorkspace,
+    enc_arith_s: &mut arith::EncoderBase,
+    data_l_out: &mut [u32],
+    channel: usize,
+    attack: bool,
+    pack_fn: F,
+) -> i32
+where
+    F: FnOnce(&mut EncoderWorkspace, &mut arith::EncoderBase, &mut BitOutputter, i32) -> i32,
+{
     let pixel_num = ebuffer.pixel_num as usize;
     let khz = ebuffer.khz;
     let enc_pixel_size_byte = ebuffer.enc_pixel_size_byte as usize;
@@ -1467,7 +1518,7 @@ where
     let mut cutoff_eff = dynamic_cutoff(ebuffer);
     let bpb = (enc_pixel_size_byte as f32 * 8.0) / (cutoff_eff.max(1) as f32);
 
-    let targets = compute_perceptual_target(
+    let mut targets = compute_perceptual_target(
         ws,
         &ebuffer.segment_setting,
         &ws.raw_mdct[channel][..pixel_num],
@@ -1476,6 +1527,12 @@ where
         &mut ebuffer.fdata_ch_buffer[channel],
     );
 
+    // Strong shaping can spread attack noise into the quiet part of a long block.
+    if attack {
+        for shift in &mut targets.target_sft {
+            *shift *= 0.25;
+        }
+    }
     let first_idx = beam_search_adm(
         &ebuffer.segment_setting,
         active_bands,
@@ -1548,6 +1605,22 @@ where
 mod tests {
     use super::*;
     use crate::lhdc_enc::lhdc_enc_workspace::EncoderWorkspace;
+
+    #[test]
+    fn isolated_attack_requires_a_quiet_lead_in() {
+        for n in [240, 480, 960] {
+            let mut pcm = vec![0; n];
+            assert!(!has_isolated_attack(&pcm));
+            pcm[n / 2] = 32000;
+            assert!(has_isolated_attack(&pcm));
+            pcm[0] = 32000;
+            assert!(!has_isolated_attack(&pcm));
+            for (i, sample) in pcm.iter_mut().enumerate() {
+                *sample = (16384.0 * (i as f64 * 0.17).sin()) as i32;
+            }
+            assert!(!has_isolated_attack(&pcm));
+        }
+    }
 
     #[test]
     fn moving_average_exact_matches_boundary_taps() {

@@ -83,6 +83,14 @@ Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `
 - **Compressed `LLESS` + `LLESS_RAW` + TDAC recovery**: Implements Savitech's compressed LPC/Rice/range-coder lossless frames, uncompressed `LLESS_RAW` fallback, 13-bit v2 headers up to `6.4 Mbps`, `AbrVbrState` hybrid switching, and `lpc_mode = 1` TDAC crossfades across `lossy -> lossless` transitions.
 - **Panic-free C ABI**: Validates aligned pointers and buffer bounds (`LHDC_FRET_BUF_NOT_ENOUGH = -11` without mutating queued frames) while keeping drop-in PipeWire compatibility (`HAVE_LHDCV5_LOSSLESS` / `HAVE_LHDCV5_BITRATE_BPS`).
 
+## Attack protection
+
+The lossy encoder checks eight intervals per channel within each 5 ms frame. A sharp increase in both signal power and first-difference energy after a quiet lead-in reduces the target spectral shifts to one quarter before ADM selection. The detector uses no lookahead and changes no decoder syntax. Below 80 bytes per channel the encoder keeps its usual masking curve because reducing the shifts increased pre-echo in the 160 kbps test.
+
+The design draws on [CELT transient analysis](https://github.com/xiph/opus/blob/main/celt/celt_encoder.c) and the [review of psychoacoustic models for perceptual coding](https://doi.org/10.3390/app9142854). The thresholds and shaping rule are specific to this encoder.
+
+Run `cargo test --release --test lossy_quality attack_noise_before_onset -- --nocapture` to measure squared PCM error in the 4 ms before 24 synthetic attacks at 48 kHz, S16. Compared with `343f926`, the aggregate error fell by 30%, 28%, 22% and 21% at 256, 320, 400 and 500 kbps respectively. This test measures one artifact on synthetic material. It does not establish perceptual transparency.
+
 ## Verification
 
 Run formatting, lints, unit tests, and integration tests:

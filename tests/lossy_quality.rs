@@ -1667,3 +1667,72 @@ fn post_masking_follows_frequency_bands_across_bitrate_changes() {
         }
     }
 }
+
+#[test]
+fn attack_noise_before_onset() {
+    let n = 240;
+    let frames = 100;
+    let mut pcm = vec![0; frames * n * 2];
+    let mut attacks = Vec::new();
+    for k in 0..24 {
+        let start = (4 * k + 2) * n + (k * 73) % n;
+        attacks.push(start);
+        for i in 0..170 {
+            let t = i as f64;
+            let env = 24000.0 * (-t / 32.0).exp();
+            let x = if k % 2 == 0 {
+                (t * 0.57 + 1.1).sin()
+            } else {
+                (t * t * 0.73 + 0.9).sin()
+            };
+            pcm[2 * (start + i)..2 * (start + i) + 2].fill((env * x) as i32);
+        }
+    }
+    // Squared PCM errors measured before attack protection (343f926).
+    for (kbps, baseline_pre, baseline_total) in [
+        (160, 8.256e9, 2.525e10),
+        (256, 3.167e9, 7.403e9),
+        (320, 1.185e9, 2.677e9),
+        (400, 3.377e8, 7.509e8),
+        (500, 8.415e7, 1.877e8),
+    ] {
+        let packets = encode_lossy_rust(48000, 16, kbps * 1000, &pcm, frames, n);
+        let params = StreamParams {
+            sr: 48000,
+            bps: 16,
+            interval: 50,
+            raw_mode: false,
+            lossless_enable: false,
+        };
+        let mut dec = LossyStreamDecoder::new(params, RefineMode::Standard);
+        let mut decoded = Vec::new();
+        for p in packets {
+            decoded.extend(dec.decode_frame_f64(&p).unwrap()[0].iter().copied());
+        }
+        let mut pre = 0.0;
+        let mut err = 0.0;
+        for &start in &attacks {
+            for i in start - 192..start + 192 {
+                let e = (decoded[i] - f64::from(pcm[2 * i])).powi(2);
+                if i < start {
+                    pre += e;
+                }
+                err += e;
+            }
+        }
+        println!("attack {kbps} pre={pre:.1} total={err:.1}");
+        let (pre_limit, total_limit) = if kbps == 160 {
+            (1.01, 1.01)
+        } else {
+            (0.90, 0.95)
+        };
+        assert!(
+            pre < baseline_pre * pre_limit,
+            "{kbps} kbps pre-echo error {pre}"
+        );
+        assert!(
+            err < baseline_total * total_limit,
+            "{kbps} kbps total error {err}"
+        );
+    }
+}
