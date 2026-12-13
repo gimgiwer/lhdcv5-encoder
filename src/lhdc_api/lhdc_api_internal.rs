@@ -56,6 +56,8 @@ const ABR_UP_RATE_TIME_CNT: u32 = 300;
 const ABR_DOWN_RATE_TIME_CNT: u32 = 4;
 const ABR_DOWN_QUEUE_LENGTH_THRESHOLD: u32 = 2;
 const ABR_RECOVERY_TICKS: u32 = 100;
+const ABR_FAST_PROBE_TICKS: u32 = 4;
+const ABR_PROBE_TICKS: u32 = 10;
 
 const VBR_UP_RATE_TIME_CNT: u32 = 100;
 const VBR_DOWN_RATE_TIME_CNT: u32 = 100;
@@ -514,6 +516,25 @@ impl Parameters {
             .unwrap_or(self.min_bitrate_inx)
     }
 
+    fn lossy_limit(&self, budget: u64) -> Result<u32> {
+        if self.sample_rate == 0 || self.samples_per_frame == 0 {
+            return Err(Error::InvalidInputParam);
+        }
+        let bytes = budget.min(u64::from(self.host_mtu_size));
+        let tier = self
+            .ceiling_for_bytes(bytes)
+            .ok_or(Error::InvalidInputParam)?;
+        let nominal = self.bitrate_table[tier as usize] * 1000;
+        if tier == self.max_bitrate_inx {
+            return Ok(nominal);
+        }
+        // One whole byte per channel after the two-byte header. A 44.1 kHz
+        // frame still carries 240 samples, so its step is 2940 bit/s.
+        let pairs = (bytes - 2) / 2;
+        let payload = pairs * 16 * u64::from(self.sample_rate) / u64::from(self.samples_per_frame);
+        Ok(nominal.max(payload as u32))
+    }
+
     fn ceiling_for_bytes(&self, budget: u64) -> Option<u32> {
         let limit = budget.min(u64::from(self.host_mtu_size));
         // The link must fit the whole nominal frame, even when compression fails.
@@ -660,7 +681,13 @@ impl Parameters {
         self.host_mtu_size = mtu;
         self.lhdc_enc.host_mtu = mtu;
         self.update_frame_info = true;
-        if self.quality_status == LHDC_ENC_IN_QUALITY_AUTO {
+        if self.quality_status == LHDC_ENC_IN_QUALITY_AUTO && !self.lhdc_enc.lossless_enable {
+            let limit = self.lossy_limit(u64::from(mtu))?;
+            if self.target_bitrate_bps > limit {
+                lhdcv5_encoder_set_bitrate_bps(self, limit)?;
+                self.abr.reset_counters();
+            }
+        } else if self.quality_status == LHDC_ENC_IN_QUALITY_AUTO {
             let ceiling = self.auto_ceiling();
             if self.target_bitrate_bps > self.bitrate_table[ceiling as usize] * 1000 {
                 lhdcv5_encoder_set_target_bitrate_inx(self, ceiling)?;
@@ -1019,47 +1046,79 @@ pub(super) fn adjust_with_capacity(
     // The transport supplies the usable budget after reserving its own overhead.
     let budget = u64::from(capacity_bps) * u64::from(lhdc.samples_per_frame)
         / (8 * u64::from(lhdc.sample_rate));
-    let ceiling = lhdc
-        .ceiling_for_bytes(budget)
-        .ok_or(Error::InvalidInputParam)?;
+    adjust_lossy(lhdc, queue_len, Some(budget))
+}
+
+fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> Result<()> {
+    let limit = lhdc.lossy_limit(budget.unwrap_or(u64::MAX))?;
+    let minimum = lhdc.bitrate_table[lhdc.min_bitrate_inx as usize] * 1000;
     let mid = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_MID as usize] * 1000;
-    let high = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_HIGH as usize] * 1000;
-    let mut limit = lhdc.bitrate_table[ceiling as usize] * 1000;
-    if ceiling == LHDC_ENC_IN_QUALITY_MID && lhdc.max_bitrate_inx >= LHDC_ENC_IN_QUALITY_HIGH {
-        // Invert the frame layout without counting the header or an odd trailing byte.
-        let per_channel = (budget.min(u64::from(lhdc.host_mtu_size)) - 2) / 2;
-        let payload =
-            per_channel * 16 * u64::from(lhdc.sample_rate) / u64::from(lhdc.samples_per_frame);
-        limit = mid.max(payload as u32);
-    }
+    let low = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_LOW as usize] * 1000;
     let current = lhdc.target_bitrate_bps;
-    if current > limit {
-        lhdcv5_encoder_set_bitrate_bps(lhdc, limit)?;
-        lhdc.abr.up_bitrate_cnt = 0;
-    } else if queue_len == 0 && (mid..high).contains(&current) && current < limit {
-        // Keep the long probe interval for small fluctuations and the first
-        // step out of MID. Recover faster within the gap with >= 8.3% spare.
-        let recovery = if current > mid && limit - current >= current / 12 {
-            ABR_RECOVERY_TICKS
-        } else {
-            ABR_UP_RATE_TIME_CNT
-        };
-        if lhdc.abr.up_bitrate_cnt >= recovery {
-            lhdcv5_encoder_set_bitrate_bps(lhdc, limit.min(high))?;
-            lhdc.abr.reset_abr_counters();
+    let mut target = current.min(limit);
+    let abr = &mut lhdc.abr;
+    if abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
+        let average = abr.dn_bitrate_sum / abr.dn_bitrate_cnt;
+        abr.dn_bitrate_cnt = 0;
+        abr.dn_bitrate_sum = 0;
+        if average > 0 {
+            let floor = lhdc.bitrate_table[abr.abr_table[0] as usize] * 1000;
+            let reduced = if average > ABR_DOWN_QUEUE_LENGTH_THRESHOLD {
+                floor
+            } else {
+                (current * 4 / 5).max(floor)
+            };
+            target = target.min(reduced.max(minimum));
+            abr.up_bitrate_cnt = 0;
         }
     }
-    // Explicit transport feedback permits probing beyond the queue-only ladder.
-    const RATES: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-    abr_step_lossy(lhdc, queue_len, ceiling, RATES)?;
-    // Count ticks with room to grow, preserving backlog history across cuts.
-    if lhdc.target_bitrate_bps == limit && (mid..high).contains(&limit) {
-        lhdc.abr.up_bitrate_cnt = 0;
+    if queue_len == 0 && current < limit {
+        let (wait, next) = if budget.is_some() {
+            let fast = current < low || (current > mid && limit - current >= current / 12);
+            let wait = if fast {
+                ABR_RECOVERY_TICKS
+            } else {
+                ABR_UP_RATE_TIME_CNT
+            };
+            (wait, if current < mid { mid.min(limit) } else { limit })
+        } else {
+            // Probe one byte per channel. Retain the nominal target when
+            // the next frame reaches the negotiated ceiling.
+            let step = 16 * lhdc.sample_rate / lhdc.samples_per_frame;
+            let pairs = current / step + 1;
+            let next = if pairs >= limit / step {
+                limit
+            } else if pairs == mid / step {
+                mid
+            } else {
+                pairs * step
+            };
+            let wait = if current < low {
+                ABR_FAST_PROBE_TICKS
+            } else {
+                ABR_PROBE_TICKS
+            };
+            (wait, next)
+        };
+        if abr.up_bitrate_cnt >= wait {
+            target = next;
+            abr.up_bitrate_cnt = 0;
+        }
+    }
+    abr.up_bitrate_cnt = if queue_len == 0 && target < limit {
+        abr.up_bitrate_cnt + 1
+    } else {
+        0
+    };
+    abr.dn_bitrate_sum = abr.dn_bitrate_sum.saturating_add(queue_len);
+    abr.dn_bitrate_cnt += 1;
+    if target != current {
+        lhdcv5_encoder_set_bitrate_bps(lhdc, target)?;
     }
     Ok(())
 }
 
-fn abr_step_lossy(
+fn await_lossless_promotion(
     lhdc: &mut Parameters,
     queue_len: u32,
     ceiling: u32,
@@ -1128,8 +1187,14 @@ pub fn lhdcv5_encoder_adjust_bitrate(lhdc: &mut Parameters, queue_len: u32) -> R
         return Err(Error::InvalidInputParam);
     }
 
-    if lhdc.abr.is_lless_enabled != 1 || lhdc.abr.is_lless_on != 1 {
-        return abr_step_lossy(lhdc, queue_len, lhdc.auto_ceiling(), lhdc.abr.abr_table);
+    if lhdc.abr.is_lless_on != 1 {
+        if lhdc.lhdc_enc.lossless_enable {
+            let ceiling = lhdc.auto_ceiling();
+            if ceiling >= LHDC_ENC_IN_QUALITY_HIGH {
+                return await_lossless_promotion(lhdc, queue_len, ceiling, lhdc.abr.abr_table);
+            }
+        }
+        return adjust_lossy(lhdc, queue_len, None);
     }
 
     if lhdc.abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
