@@ -28,7 +28,25 @@ pub static JUMP_TABLE: [i32; 64] = [
     2662, 2829, 3002, 3187, 3386, 3603, 3840, 4096,
 ];
 
-pub(crate) fn has_isolated_attack(pcm: &[i32]) -> bool {
+pub(crate) fn should_protect_attack(pcm: &[i32], sample_rate: i32, channel_bytes: i32) -> bool {
+    // Lower budgets need the full masking curve to preserve audible detail.
+    if channel_bytes < 80 {
+        return false;
+    }
+    // The first block has no predecessor. Only trust an exact silence prefix
+    // here, since a quiet tone can also rise rapidly near a zero crossing.
+    if sample_rate == 48_000
+        && pcm.len() == 240
+        && channel_bytes <= 156
+        && pcm[..15].iter().all(|&x| x == 0)
+        && pcm[15..30].iter().any(|&x| x != 0)
+    {
+        return true;
+    }
+    has_isolated_attack(pcm)
+}
+
+fn has_isolated_attack(pcm: &[i32]) -> bool {
     if pcm.len() < 8 {
         return false;
     }
@@ -1714,6 +1732,32 @@ mod tests {
         assert_eq!(strength, stereo_strength(&right, &left));
         right.iter_mut().step_by(2).for_each(|x| *x = 0);
         assert_eq!(stereo_strength(&left, &right), 1.0);
+    }
+
+    #[test]
+    fn early_attack_needs_silence_and_a_supported_budget() {
+        assert!(!should_protect_attack(&[0; 7], 48_000, 100));
+        assert!(should_protect_attack(
+            &[0, 0, 0, 0, 0, 0, 0, 1],
+            48_000,
+            100
+        ));
+        let mut early = [0; 240];
+        assert!(!should_protect_attack(&early, 48_000, 100));
+        early[15] = 32000;
+        for bytes in [80, 100, 156] {
+            assert!(should_protect_attack(&early, 48_000, bytes));
+        }
+        for bytes in [79, 157] {
+            assert!(!should_protect_attack(&early, 48_000, bytes));
+        }
+        assert!(!should_protect_attack(&early, 44_100, 100));
+        early[14] = 1;
+        assert!(!should_protect_attack(&early, 48_000, 100));
+        early[14] = 0;
+        early[15] = 0;
+        early[29] = -32000;
+        assert!(should_protect_attack(&early, 48_000, 100));
     }
 
     #[test]

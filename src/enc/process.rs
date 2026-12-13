@@ -22,7 +22,7 @@ use crate::lhdc_enc::lhdc_enc_header::{
 use crate::lhdc_enc::lhdc_enc_workspace::*;
 use crate::lhdc_enc::lossless::{CompressionEffort, LosslessConfig, LosslessEncoder, MAX_CH_BYTES};
 use crate::lhdc_enc::perceptual::{
-    cal_avg_eng, encode_with_shaping, has_isolated_attack, stereo_strength, PerceptualWorkspace,
+    cal_avg_eng, encode_with_shaping, should_protect_attack, stereo_strength, PerceptualWorkspace,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -410,8 +410,11 @@ fn encode_lossy_channel(
     pcm: &[i32],
     strength: f32,
 ) -> i32 {
-    // Lower budgets need the full masking curve to preserve audible detail.
-    let attack = fdata_all_buffer.enc_pixel_size_byte >= 80 && has_isolated_attack(pcm);
+    let attack = should_protect_attack(
+        pcm,
+        fdata_all_buffer.khz,
+        fdata_all_buffer.enc_pixel_size_byte,
+    );
     encode_with_shaping(
         ws,
         fdata_all_buffer,
