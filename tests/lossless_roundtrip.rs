@@ -1287,3 +1287,59 @@ fn falling_capacity_does_not_hide_a_backlog() {
     }
     assert_eq!(ctx.last_bitrate(), 160);
 }
+
+#[test]
+fn capacity_recovery_counts_headroom_instead_of_time_at_the_limit() {
+    for duration in [1, 110, 300, 350] {
+        let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+        for _ in 0..900 {
+            ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+        }
+        for _ in 0..duration {
+            ctx.adjust_bitrate_with_capacity(0, 600_000).unwrap();
+        }
+        for _ in 0..100 {
+            ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+            assert_eq!(ctx.last_bitrate(), 595);
+        }
+        ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+        assert_eq!(ctx.last_bitrate(), 774, "dip lasted {duration} ticks");
+    }
+}
+
+#[test]
+fn capacity_recovery_waits_for_a_clear_queue_and_ignores_small_spikes() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+    for _ in 0..900 {
+        ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+    }
+    for _ in 0..200 {
+        ctx.adjust_bitrate_with_capacity(0, 800_000).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 774);
+    ctx.adjust_bitrate_with_capacity(1, 900_000).unwrap();
+    assert_eq!(ctx.last_bitrate(), 774);
+    for _ in 0..100 {
+        ctx.adjust_bitrate_with_capacity(0, 900_000).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 774);
+    ctx.adjust_bitrate_with_capacity(0, 900_000).unwrap();
+    assert_eq!(ctx.last_bitrate(), 896);
+}
+
+#[test]
+fn capacity_recovery_does_not_skip_the_mid_tier() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+    for _ in 0..610 {
+        ctx.adjust_bitrate_with_capacity(0, 502_400).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 500);
+    for _ in 0..299 {
+        ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+        assert_eq!(ctx.last_bitrate(), 500);
+    }
+    ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+    assert_eq!(ctx.last_bitrate(), 500);
+    ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+    assert_eq!(ctx.last_bitrate(), 774);
+}

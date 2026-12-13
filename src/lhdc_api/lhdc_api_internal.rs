@@ -1032,22 +1032,31 @@ pub(super) fn adjust_with_capacity(
             per_channel * 16 * u64::from(lhdc.sample_rate) / u64::from(lhdc.samples_per_frame);
         limit = mid.max(payload as u32);
     }
-    if lhdc.target_bitrate_bps > limit {
+    let current = lhdc.target_bitrate_bps;
+    if current > limit {
         lhdcv5_encoder_set_bitrate_bps(lhdc, limit)?;
-        // Repeated capacity cuts must not erase the queue history.
         lhdc.abr.up_bitrate_cnt = 0;
-    } else if queue_len == 0
-        && lhdc.abr.up_bitrate_cnt >= ABR_UP_RATE_TIME_CNT
-        && (mid..high).contains(&lhdc.target_bitrate_bps)
-        && lhdc.target_bitrate_bps < limit
-    {
-        // An intermediate target rounds up to HIGH in the index-based controller.
-        lhdcv5_encoder_set_bitrate_bps(lhdc, limit.min(high))?;
-        lhdc.abr.reset_abr_counters();
+    } else if queue_len == 0 && (mid..high).contains(&current) && current < limit {
+        // Keep the long probe interval for small fluctuations and the first
+        // step out of MID. Recover faster within the gap with >= 8.3% spare.
+        let recovery = if current > mid && limit - current >= current / 12 {
+            ABR_RECOVERY_TICKS
+        } else {
+            ABR_UP_RATE_TIME_CNT
+        };
+        if lhdc.abr.up_bitrate_cnt >= recovery {
+            lhdcv5_encoder_set_bitrate_bps(lhdc, limit.min(high))?;
+            lhdc.abr.reset_abr_counters();
+        }
     }
     // Explicit transport feedback permits probing beyond the queue-only ladder.
     const RATES: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-    abr_step_lossy(lhdc, queue_len, ceiling, RATES)
+    abr_step_lossy(lhdc, queue_len, ceiling, RATES)?;
+    // Count ticks with room to grow, preserving backlog history across cuts.
+    if lhdc.target_bitrate_bps == limit && (mid..high).contains(&limit) {
+        lhdc.abr.up_bitrate_cnt = 0;
+    }
+    Ok(())
 }
 
 fn abr_step_lossy(
