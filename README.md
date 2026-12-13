@@ -102,6 +102,16 @@ cargo clippy --all-targets -- -D warnings
 cargo test --release
 ```
 
+### Offline hybrid verification
+
+Set `LHDC_TEST_PCM` to a local file containing packed little-endian 24-bit stereo PCM at 48 kHz. The test reads the file into memory and processes complete 5 ms frames. It runs both the original PCM and a 16-bit truncation at five MTUs with HIGH5 and compressed lossless enabled.
+
+```sh
+LHDC_TEST_PCM=/path/to/audio.s24le cargo test --release --test lossless_roundtrip measure_hybrid_music -- --ignored --nocapture
+```
+
+The CSV rows count frames with two, one or zero lossless channels. The reference decoder checks every sample in every lossless channel against its input. Only frames with two lossless channels preserve the full stereo signal. The reported bitrate includes LHDC headers and excludes Bluetooth transport overhead.
+
 ### Verification scope and hardware status
 
 - **Lossy & hybrid fallback (verified against third-party decoders and live hardware)**: Decoded cleanly with zero errors across 141 combinations (`44.1/48/96 kHz`, `16/24-bit`, `160–1000 kbps` + ABR) via `WillyBilly06/LHDC-V5-Decoder`, verified under Cortex-M33 Unicorn emulation against Savitech's firmware decoder `ovl[8]` (`BES-LHDC-5.2.0_231221_115112`, including `LHDCAUTH`), and tested live over A2DP on `realme Buds Air 8 Pro` (`S24LE 2ch 48000 Hz`, `pw-top ERR = 0`).

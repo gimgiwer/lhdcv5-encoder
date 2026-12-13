@@ -1467,3 +1467,89 @@ fn queue_auto_never_drops_below_the_negotiated_minimum() {
     assert!(ctx.adjust_bitrate_with_capacity(0, 323_199).is_err());
     assert_eq!(ctx.last_bitrate(), 320);
 }
+
+#[test]
+#[ignore = "set LHDC_TEST_PCM to a 48 kHz stereo s24le file"]
+fn measure_hybrid_music() {
+    let path = std::env::var_os("LHDC_TEST_PCM").expect("set LHDC_TEST_PCM");
+    let raw = std::fs::read(path).expect("read packed stereo PCM");
+    let frames = raw.chunks_exact(240 * 2 * 3);
+    assert!(frames.len() > 0, "need at least one complete 5 ms frame");
+    println!("bits,mtu,frames,both_lossless,one_lossless,both_lossy,encoded_bps");
+    for bits in [24, 16] {
+        let params = StreamParams {
+            sr: 48000,
+            bps: bits,
+            interval: 50,
+            raw_mode: false,
+            lossless_enable: true,
+        };
+        for mtu in [564, 626, 665, 1005, 1392] {
+            let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+            ctx.init_encoder_ex(
+                48000,
+                bits,
+                LHDC_QUALITY_HIGH5,
+                LHDC_FRAME_5MS,
+                mtu,
+                LHDC_ENC_INTERVAL_20MS,
+                true,
+            )
+            .unwrap();
+            let mut out = vec![0; mtu as usize];
+            let mut counts = [0u64; 3];
+            let mut total_bytes = 0u64;
+            for (index, chunk) in frames.clone().enumerate() {
+                let samples: Vec<_> = chunk
+                    .chunks_exact(3)
+                    .map(|s| i32::from_le_bytes([0, s[0], s[1], s[2]]) >> (32 - bits))
+                    .collect();
+                let pcm = pack_pcm(&samples, bits);
+                let (mut bytes, mut n) = (0, 0);
+                ctx.enc_process(&pcm, &mut out, &mut bytes, &mut n).unwrap();
+                assert!(bytes <= mtu);
+                // At HIGH5 each of these MTUs holds exactly one encoded frame.
+                assert_eq!(n, 1);
+                let decoded = decode_packet(&out[..bytes as usize], 1, &params).unwrap();
+                let mut exact = 0;
+                for (ch, channel) in decoded[0].channels.iter().enumerate() {
+                    if let Some(reconstructed) = &channel.pcm {
+                        assert_eq!(reconstructed.len(), 240);
+                        for (i, &sample) in reconstructed.iter().enumerate() {
+                            assert_eq!(
+                                sample,
+                                samples[2 * i + ch],
+                                "frame {index}, channel {ch}, sample {i}"
+                            );
+                        }
+                        exact += 1;
+                    }
+                }
+                counts[exact] += 1;
+                total_bytes += u64::from(bytes);
+            }
+            let [lossy, mixed, both] = counts;
+            let total = frames.len() as u64;
+            let bps = total_bytes * 8 * 200 / total;
+            println!("{bits},{mtu},{total},{both},{mixed},{lossy},{bps}");
+        }
+    }
+}
+
+#[test]
+fn queue_auto_distinguishes_moderate_and_severe_congestion() {
+    for (queue, expected) in [(2, 320), (3, 160)] {
+        let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+        for _ in 0..5 {
+            ctx.adjust_bitrate(queue).unwrap();
+        }
+        assert_eq!(ctx.last_bitrate(), expected);
+    }
+}
+
+#[test]
+fn auto_rejects_uninitialized_frame_size() {
+    let mut params = lhdcv5::lhdc_api::lhdc_api_internal::Parameters::new(LHDC_VERSION_1).unwrap();
+    params.quality_status = LHDC_QUALITY_AUTO;
+    assert!(params.set_current_mtu(665).is_err());
+}
