@@ -85,8 +85,6 @@ pub struct PerceptualWorkspace {
     pub res_bits: Box<[i32]>,
     pub queue1: Box<[u32]>,
     pub queue2: Box<[u8]>,
-    pub arith_out: Box<[u8]>,
-    pub scratch_words: Box<[u32]>,
     pub active_bands: usize,
     pub band_bark: [f32; MAX_BANDS],
     pub band_ath_db: [f32; MAX_BANDS],
@@ -113,8 +111,6 @@ impl PerceptualWorkspace {
             res_bits: vec![0i32; frame_cap].into_boxed_slice(),
             queue1: vec![0u32; frame_cap].into_boxed_slice(),
             queue2: vec![0u8; sym_cap].into_boxed_slice(),
-            arith_out: vec![0u8; sym_cap].into_boxed_slice(),
-            scratch_words: vec![0u32; MAX_CH_BYTES / 4 + 16].into_boxed_slice(),
             active_bands: 0,
             band_bark: [0.0; MAX_BANDS],
             band_ath_db: [0.0; MAX_BANDS],
@@ -1190,24 +1186,14 @@ fn generate_lossy_symbols(
     Some(size2)
 }
 
-struct MeasuredRate {
-    total_bits: i32,
-    fdata_q_size: usize,
-}
-
-/// Non-aliased zero-allocation exact bit counter for one `(symbol_flag, init_bn_wire)`
-/// candidate using `arith::Encoder`.
-#[allow(clippy::too_many_arguments)]
-fn measure_lossy_channel_bits(
+fn prepare_symbols(
     ws: &mut PerceptualWorkspace,
     ebuffer: &EncoderWorkspace,
-    enc_arith_base: &mut arith::EncoderBase,
     cutoff: usize,
     valid: usize,
-    nz_count: usize,
     symbol_flag: u8,
     init_bn_wire: i32,
-) -> Option<MeasuredRate> {
+) -> Option<(usize, usize)> {
     let start = cutoff - valid;
     let q_slice = &ws.q_abs[start..cutoff];
     let log_slice = &ws.log_q[start..cutoff];
@@ -1242,36 +1228,45 @@ fn measure_lossy_channel_bits(
         &mut ws.queue2[..sym_limit],
     )?;
 
-    let mut scratch_bo = BitOutputter::new(&mut ws.scratch_words);
-    let arith_limit = ws
-        .arith_out
-        .len()
-        .min(ebuffer.fdata_enc_buffer.level.fdata_q_quant_2_symbol.len() * 4);
-    let arith_bytes = {
-        let mut enc_arith = arith::Encoder::new(enc_arith_base, &mut ws.arith_out[..arith_limit]);
-        enc_arith.program(
-            &ebuffer.init_fq_tbl_01,
-            ebuffer.segment_setting.arith_init_0,
-        );
-        for &uc in &ws.queue2[..valid] {
-            enc_arith.symbol_3(u32::from(uc)).ok()?;
-        }
-        enc_arith.program(
-            &ebuffer.init_fq_tbl_02,
-            ebuffer.segment_setting.arith_init_1,
-        );
-        for &uc in &ws.queue2[valid..fdata_q_size] {
-            enc_arith.symbol_3(u32::from(uc)).ok()?;
-        }
-        enc_arith.clear(&mut scratch_bo).ok()?
-    };
+    Some((fdata_q_size, rem_sum))
+}
+
+fn measure_lossy_channel_bits(
+    ws: &mut PerceptualWorkspace,
+    ebuffer: &EncoderWorkspace,
+    enc_arith_base: &mut arith::EncoderBase,
+    cutoff: usize,
+    valid: usize,
+    nz_count: usize,
+    (symbol_flag, init_bn_wire): (u8, i32),
+) -> Option<i32> {
+    let (fdata_q_size, rem_sum) =
+        prepare_symbols(ws, ebuffer, cutoff, valid, symbol_flag, init_bn_wire)?;
+    let mut counter = arith::Encoder::new(enc_arith_base, &mut []);
+    counter.program(
+        &ebuffer.init_fq_tbl_01,
+        ebuffer.segment_setting.arith_init_0,
+    );
+    counter.count_symbols(&ws.queue2[..valid])?;
+    counter.program(
+        &ebuffer.init_fq_tbl_02,
+        ebuffer.segment_setting.arith_init_1,
+    );
+    counter.count_symbols(&ws.queue2[valid..fdata_q_size])?;
+    let arith_bytes = counter.counted_bytes();
+    if arith_bytes
+        > ws.queue2
+            .len()
+            .min(ebuffer.fdata_enc_buffer.level.fdata_q_quant_2_symbol.len() * 4)
+            .min(MAX_CH_BYTES + 64)
+    {
+        return None;
+    }
+    let arith_bytes = arith_bytes as i32;
 
     let lsb_sign_bits = (rem_sum + nz_count).max(24) as i32;
     let total_bits = ebuffer.header_data_size + (arith_bytes << 3) + lsb_sign_bits;
-    Some(MeasuredRate {
-        total_bits,
-        fdata_q_size,
-    })
+    Some(total_bits)
 }
 
 /// Evaluates `symbol_flag in {0, 1}` (or `1` only during coarse bisection),
@@ -1286,7 +1281,7 @@ fn find_best_entropy_params(
     nz_count: usize,
     both_flags: bool,
     optimize_init_bn: bool,
-) -> Option<(i32, u8, i32, usize)> {
+) -> Option<(i32, u8, i32)> {
     let start = cutoff - valid;
     let nat_wire = if ebuffer.fdata_quant_rem_data_size == 0 {
         0
@@ -1297,48 +1292,43 @@ fn find_best_entropy_params(
     let mut best_bits = i32::MAX;
     let mut best_flag = 1u8;
     let mut best_bn = nat_wire;
-    let mut best_q_size = 0usize;
 
     let flags: &[u8] = if both_flags { &[1u8, 0u8] } else { &[1u8] };
     for &flag in flags {
-        if let Some(m) = measure_lossy_channel_bits(
+        if let Some(bits) = measure_lossy_channel_bits(
             ws,
             ebuffer,
             enc_arith_base,
             cutoff,
             valid,
             nz_count,
-            flag,
-            nat_wire,
+            (flag, nat_wire),
         ) {
-            if m.total_bits < best_bits {
-                best_bits = m.total_bits;
+            if bits < best_bits {
+                best_bits = bits;
                 best_flag = flag;
                 best_bn = nat_wire;
-                best_q_size = m.fdata_q_size;
             }
         }
     }
 
     if optimize_init_bn && ebuffer.fdata_quant_rem_data_size > 0 && best_bits < i32::MAX {
-        for bn in [(nat_wire - 1).max(0), (nat_wire + 1).min(15), 0] {
-            if bn == nat_wire {
-                continue;
-            }
-            if let Some(m) = measure_lossy_channel_bits(
+        let neighbors = [nat_wire - 1, nat_wire + 1]
+            .into_iter()
+            .filter(|bn| (0..=15).contains(bn));
+        for bn in neighbors.chain((nat_wire > 1).then_some(0)) {
+            if let Some(bits) = measure_lossy_channel_bits(
                 ws,
                 ebuffer,
                 enc_arith_base,
                 cutoff,
                 valid,
                 nz_count,
-                best_flag,
-                bn,
+                (best_flag, bn),
             ) {
-                if m.total_bits + 4 < best_bits {
-                    best_bits = m.total_bits;
+                if bits + 4 < best_bits {
+                    best_bits = bits;
                     best_bn = bn;
-                    best_q_size = m.fdata_q_size;
                 }
             }
         }
@@ -1347,7 +1337,7 @@ fn find_best_entropy_params(
     if best_bits == i32::MAX {
         None
     } else {
-        Some((best_bits, best_flag, best_bn, best_q_size))
+        Some((best_bits, best_flag, best_bn))
     }
 }
 
@@ -1357,7 +1347,6 @@ struct WinnerParams {
     cutoff: usize,
     symbol_flag: u8,
     init_bn_wire: i32,
-    fdata_q_size: usize,
 }
 
 /// Binary-searches `offset_size in lo_off..=511` for the finest quantization step
@@ -1387,7 +1376,7 @@ fn bisect_offset_size(
             &mut ws.log_q,
         );
         let both_flags = (hi - lo) <= 16;
-        if let Some((bits, flag, bn, q_sz)) = find_best_entropy_params(
+        if let Some((bits, flag, bn)) = find_best_entropy_params(
             ws,
             ebuffer,
             enc_arith_s,
@@ -1403,7 +1392,6 @@ fn bisect_offset_size(
                     cutoff,
                     symbol_flag: flag,
                     init_bn_wire: bn,
-                    fdata_q_size: q_sz,
                 });
                 hi = mid - 1;
                 continue;
@@ -1463,7 +1451,7 @@ fn refine_winning_offset(
             &mut ws.q_abs,
             &mut ws.log_q,
         );
-        if let Some((bits, flag, bn, q_sz)) = find_best_entropy_params(
+        if let Some((bits, flag, bn)) = find_best_entropy_params(
             ws,
             ebuffer,
             enc_arith_s,
@@ -1488,7 +1476,6 @@ fn refine_winning_offset(
                     cutoff: win.cutoff,
                     symbol_flag: flag,
                     init_bn_wire: bn,
-                    fdata_q_size: q_sz,
                 };
             }
         }
@@ -1520,17 +1507,16 @@ where
         &mut ws.q_abs,
         &mut ws.log_q,
     );
-    let measured = measure_lossy_channel_bits(
+    let Some((final_q_size, _)) = prepare_symbols(
         ws,
         ebuffer,
-        enc_arith_s,
         win.cutoff,
         final_valid,
-        final_nz,
         win.symbol_flag,
         win.init_bn_wire,
-    );
-    let final_q_size = measured.map_or(win.fdata_q_size, |m| m.fdata_q_size);
+    ) else {
+        return -1;
+    };
 
     ebuffer.fdata_ch_buffer[channel].offset_size = win.offset_size;
     ebuffer.fdata_enc_buffer.lossy_fdata_buf[..pixel_num]
@@ -1690,7 +1676,6 @@ where
         cutoff: 4,
         symbol_flag: 1,
         init_bn_wire: 0,
-        fdata_q_size: 4,
     });
     let win = refine_winning_offset(
         ws,
@@ -1708,6 +1693,24 @@ where
 mod tests {
     use super::*;
     use crate::lhdc_enc::lhdc_enc_workspace::EncoderWorkspace;
+
+    #[test]
+    fn exhausted_symbol_buffer_never_packs_stale_data() {
+        let mut ebuf = EncoderWorkspace::new(48000, 50, 240, 960, 48);
+        assert_eq!(ebuf.reset(50, 48000, 24, 2, 125), 0);
+        ebuf.lossy_symbol_size_top = 0;
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        ws.queue2.fill(2);
+        let result = encode_lossy_channel_perceptual(
+            &mut ws,
+            &mut ebuf,
+            &mut arith::EncoderBase::default(),
+            &mut [0; 256],
+            0,
+            |_, _, _, _| panic!("packing after symbol generation failed"),
+        );
+        assert_eq!(result, -1);
+    }
 
     #[test]
     fn refinement_spends_bits_from_dc_and_skips_zero_bins() {

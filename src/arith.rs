@@ -165,13 +165,37 @@ impl<'a> Encoder<'a> {
 
     pub fn symbol_3(&mut self, symbol: u32) -> Result<()> {
         self.symbol_1(symbol)?;
+        self.update_model(symbol);
+        Ok(())
+    }
+
+    #[inline]
+    fn update_model(&mut self, symbol: u32) {
         if self.base.ring.shift(symbol as u8) {
             self.symbol_2(symbol)
         } else {
             self.symbol_frequency(symbol)
         }
-        Ok(())
     }
+
+    // Probe only the interval width. Carry propagation changes bytes, never their count.
+    pub(crate) fn count_symbols(&mut self, symbols: &[u8]) -> Option<()> {
+        for &symbol in symbols {
+            let i = usize::from(symbol);
+            let cdf = &self.base.arith.cdf;
+            let width = (self.base.valid_bits >> 15).wrapping_mul(cdf[i + 1].wrapping_sub(cdf[i]));
+            let bytes = width.leading_zeros() / 8;
+            self.base.valid_bits = width.checked_shl(8 * bytes)?;
+            self.base.write_head += bytes as usize;
+            self.update_model(u32::from(symbol));
+        }
+        Some(())
+    }
+
+    pub(crate) fn counted_bytes(&self) -> usize {
+        self.base.write_head + 1 + usize::from(self.base.valid_bits <= 2 * HIGH_BYTE_ONE)
+    }
+
     // TODO(b/454096420): This function is not well-tested by the current suite.
     pub fn clear(&mut self, bit_outputter: &mut BitOutputter) -> Result<i32> {
         if self.base.valid_bits <= 2 * HIGH_BYTE_ONE {
@@ -189,4 +213,64 @@ impl<'a> Encoder<'a> {
 
 fn scale_of_probility(deno: u32) -> u32 {
     0x80000000 / deno
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counting_evicts_old_symbols_from_the_probability_model() {
+        let mut base = EncoderBase::default();
+        let mut probe = Encoder::new(&mut base, &mut []);
+        probe.program(&[10, 10, 10], 2);
+        probe.count_symbols(&[0, 1, 2, 2]).unwrap();
+        assert_eq!(probe.base.arith.input[..3], [10, 10, 12]);
+    }
+
+    #[test]
+    fn count_matches_flush_at_final_interval_boundary() {
+        for width in [HIGH_BYTE_ONE, 2 * HIGH_BYTE_ONE, 2 * HIGH_BYTE_ONE + 1] {
+            let mut base = EncoderBase::default();
+            let mut bytes = [0; 2];
+            let mut words = [0; 1];
+            let mut encoder = Encoder::new(&mut base, &mut bytes);
+            encoder.base.valid_bits = width;
+            let expected = encoder.counted_bytes();
+            let written = encoder.clear(&mut BitOutputter::new(&mut words)).unwrap();
+            assert_eq!(expected, written as usize);
+        }
+    }
+
+    #[test]
+    fn counted_lengths_match_emitted_bytes_across_model_changes() {
+        let mut seed = 1u32;
+        let symbols: Vec<_> = (0..2048)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed % 3) as u8
+            })
+            .collect();
+        for len in (0..=128).chain([239, 240, 480, 960, 2048]) {
+            let mut bytes = [0; 4096];
+            let mut words = [0; 1024];
+            let mut writer_base = EncoderBase::default();
+            let mut probe_base = EncoderBase::default();
+            let mut writer = Encoder::new(&mut writer_base, &mut bytes);
+            let mut probe = Encoder::new(&mut probe_base, &mut []);
+            let (first, second) = symbols[..len].split_at(len / 3);
+            for (part, counts, window) in [(first, [40, 8, 1], 32), (second, [1, 3, 12], 64)] {
+                writer.program(&counts, window);
+                probe.program(&counts, window);
+                for &symbol in part {
+                    writer.symbol_3(symbol.into()).unwrap();
+                }
+                probe.count_symbols(part).unwrap();
+                assert_eq!(probe.base.valid_bits, writer.base.valid_bits);
+                assert_eq!(probe.base.write_head, writer.base.write_head);
+            }
+            let written = writer.clear(&mut BitOutputter::new(&mut words)).unwrap();
+            assert_eq!(probe.counted_bytes(), written as usize);
+        }
+    }
 }
