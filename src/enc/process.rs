@@ -17,7 +17,7 @@ use crate::bits::output::BitOutputter;
 use crate::enc::context::Context;
 use crate::lhdc_enc::lhdc_enc_freq_process::*;
 use crate::lhdc_enc::lhdc_enc_header::{
-    enc_modify_enc_frm_len_header_v2, enc_process_header, enc_process_header_v2, Header,
+    enc_modify_enc_frm_len_header_v2, enc_process_header, enc_process_header_v2,
 };
 use crate::lhdc_enc::lhdc_enc_workspace::*;
 use crate::lhdc_enc::lossless::{CompressionEffort, LosslessConfig, LosslessEncoder, MAX_CH_BYTES};
@@ -482,6 +482,26 @@ pub(crate) fn channel_payload_bytes(
     bps * duration / (divisor * channels)
 }
 
+fn checked_payload_bytes(
+    channel: i32,
+    khz: i32,
+    ms: i32,
+    bitrate: i32,
+    lossless: bool,
+) -> Option<i32> {
+    if !(1..=2).contains(&channel) || ms != 50 || !(0..=6_400_000).contains(&bitrate) {
+        return None;
+    }
+    let bytes = channel_payload_bytes(channel, khz, ms, bitrate);
+    // Only negotiated 96 kHz streams keep the extended header during lossy fallback.
+    let max = if lossless && khz == 96000 {
+        2000
+    } else {
+        0x3ff
+    };
+    (15..=max).contains(&bytes).then_some(bytes)
+}
+
 pub fn lhdc_enc_init(
     channel: i32,
     resolution: i32,
@@ -490,19 +510,15 @@ pub fn lhdc_enc_init(
     bitrate: i32,
     ctx: &mut Context,
 ) -> Result<()> {
-    if !(1..=2).contains(&channel)
-        || resolution != 16 && resolution != 24
-        || !matches!(khz, 44100 | 48000 | 96000 | 192000)
-        || ms != 50
-        || !(0..=6_400_000).contains(&bitrate)
-    {
+    if !matches!(resolution, 16 | 24) || !matches!(khz, 44100 | 48000 | 96000 | 192000) {
         return Err(Error::Encoder);
     }
-    let frame_len: i32 = channel_payload_bytes(channel, khz, ms, bitrate);
-    ctx.hdr_s().enc_frm_len_provided = frame_len;
+    let frame_len = checked_payload_bytes(channel, khz, ms, bitrate, ctx.lossless_enable)
+        .ok_or(Error::Encoder)?;
     if lhdc_enc_lossy_start(ctx, channel, resolution, khz, ms, frame_len) < 0 {
         return Err(Error::Encoder);
     }
+    ctx.hdr_s.enc_frm_len_provided = frame_len;
     let ll_cfg = LosslessConfig {
         sample_rate: khz as u32,
         bits_per_sample: resolution as u8,
@@ -534,20 +550,21 @@ pub fn lhdc_enc_get_samples_per_frame(s_fps: &mut i32, ctx: &mut Context) {
 }
 
 pub fn lhdc_enc_set_bitrate(bitrate: i32, ctx: &mut Context) -> Result<()> {
-    if !(0..=6_400_000).contains(&bitrate) {
+    let workspace = &mut ctx.ebuffer;
+    let frame_len = checked_payload_bytes(
+        workspace.ch_num,
+        workspace.khz,
+        workspace.ms,
+        bitrate,
+        ctx.lossless_enable,
+    )
+    .ok_or(Error::BadParams)?;
+    if frame_len != workspace.enc_pixel_size_byte
+        && lhdc_enc_lossy_frame_length_program(frame_len, workspace) < 0
+    {
         return Err(Error::BadParams);
     }
-    let fdata_all_buffer: &mut EncoderWorkspace = ctx.ebuffer();
-    let channel = fdata_all_buffer.ch_num;
-    let khz = fdata_all_buffer.khz;
-    let ms = fdata_all_buffer.ms;
-    let header: &mut Header = ctx.hdr_s();
-    let frame_len: i32 = channel_payload_bytes(channel, khz, ms, bitrate);
-    header.enc_frm_len_provided = frame_len;
-    header.enc_frm_len_need_update = 1;
-    if lhdc_enc_lossy_frame_length_program(frame_len, ctx.ebuffer()) < 0 {
-        return Err(Error::BadParams);
-    }
+    ctx.hdr_s.enc_frm_len_provided = frame_len;
     Ok(())
 }
 

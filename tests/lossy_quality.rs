@@ -1875,3 +1875,82 @@ fn weak_treble_survives_a_dense_low_band() {
         );
     }
 }
+
+#[test]
+fn rejected_rate_preserves_the_next_packet() {
+    let mut ctx = EncContext::new(2, 48000, 50, 0).unwrap();
+    lhdc_enc_init(2, 24, 48000, 50, 400_000, &mut ctx).unwrap();
+    let (pcm, _, frames, n) = shared_bass_fixture();
+    let control = encode_lossy_rust(48000, 24, 400_000, &pcm, frames, n);
+    let mut packet = [0; 4096];
+    for (frame, expected) in control.iter().take(3).enumerate() {
+        if frame > 0 {
+            let invalid = [0, 47_999][frame - 1];
+            assert!(lhdc_enc_set_bitrate(invalid, &mut ctx).is_err());
+        }
+        let mut size = 0;
+        lhdc_enc_encode(
+            &mut frame_planar(&pcm, n, frame),
+            &mut packet,
+            &mut size,
+            &mut ctx,
+        );
+        assert_eq!(size as usize, expected.len());
+        assert_eq!(&packet[..size as usize], expected);
+    }
+}
+
+#[test]
+fn rate_change_requires_an_initialized_stream() {
+    let mut ctx = EncContext::new(2, 48000, 50, 0).unwrap();
+    assert!(lhdc_enc_set_bitrate(400_000, &mut ctx).is_err());
+}
+
+#[test]
+fn lossy_header_rejects_channel_lengths_above_ten_bits() {
+    let mut ctx = EncContext::new(2, 48000, 50, 0).unwrap();
+    let overflow = 1024 * 3200;
+    ctx.lossless_enable = true;
+    assert!(lhdc_enc_init(2, 24, 48000, 50, overflow, &mut ctx).is_err());
+    lhdc_enc_init(2, 24, 48000, 50, overflow - 1, &mut ctx).unwrap();
+    assert!(lhdc_enc_set_bitrate(overflow, &mut ctx).is_err());
+    assert_eq!(ctx.hdr_s.enc_frm_len_provided, 1023);
+}
+
+#[test]
+fn extended_header_keeps_the_high_length_bit_on_lossy_fallback() {
+    let mut ctx = EncContext::new(2, 96000, 50, 0).unwrap();
+    assert!(lhdc_enc_init(2, 24, 96000, 50, 1024 * 3200, &mut ctx).is_err());
+    ctx.lossless_enable = true;
+    lhdc_enc_init(2, 24, 96000, 50, 400_000, &mut ctx).unwrap();
+    lhdc_enc_set_bitrate(1024 * 3200, &mut ctx).unwrap();
+    assert!(lhdc_enc_set_bitrate(6_400_001, &mut ctx).is_err());
+    let mut packet = [0; 4096];
+    let mut size = 0;
+    lhdc_enc_encode(&mut [0; 960], &mut packet, &mut size, &mut ctx);
+    let params = StreamParams {
+        sr: 96000,
+        bps: 24,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: true,
+    };
+    assert_eq!(size, 2050);
+    assert_eq!(
+        parse_header(&packet[..size as usize], &params).unwrap().1,
+        1024
+    );
+}
+
+#[test]
+fn invalid_rate_reinitialization_keeps_stream_geometry() {
+    let mut ctx = EncContext::new(2, 48000, 50, 0).unwrap();
+    lhdc_enc_init(2, 24, 48000, 50, 400_000, &mut ctx).unwrap();
+    for (channels, interval, rate) in [(0, 50, 400_000), (2, 25, 400_000), (2, 50, 44_100 - 1)] {
+        assert!(lhdc_enc_init(channels, 16, 44100, interval, rate, &mut ctx).is_err());
+        assert_eq!(ctx.ebuffer.khz, 48000);
+        assert_eq!(ctx.ebuffer.resolution, 24);
+    }
+    lhdc_enc_set_bitrate(48_000, &mut ctx).unwrap();
+    assert_eq!(ctx.hdr_s.enc_frm_len_provided, 15);
+}
