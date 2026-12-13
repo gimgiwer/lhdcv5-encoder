@@ -1202,3 +1202,88 @@ fn capacity_recovers_below_the_queue_only_floor() {
         assert_eq!(ctx.last_bitrate(), 192);
     }
 }
+
+#[test]
+fn capacity_uses_the_gap_below_high_quality() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+    for _ in 0..1200 {
+        ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+    }
+    // 487 whole bytes, minus two for the header, split evenly between channels.
+    assert_eq!(packet(&mut ctx, 665).unwrap().len(), 486);
+    assert_eq!(ctx.last_bitrate(), 774);
+    ctx.adjust_bitrate_with_capacity(0, 640_000).unwrap();
+    assert_eq!(packet(&mut ctx, 665).unwrap().len(), 400);
+    for _ in 0..100 {
+        ctx.adjust_bitrate_with_capacity(0, 900_000).unwrap();
+    }
+    assert_eq!(packet(&mut ctx, 665).unwrap().len(), 400);
+    for _ in 0..300 {
+        ctx.adjust_bitrate_with_capacity(0, 902_400).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 900);
+    for _ in 0..5 {
+        ctx.adjust_bitrate_with_capacity(12, 780_000).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 160);
+}
+
+#[test]
+fn capacity_respects_mtu_and_negotiated_limit_in_the_gap() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 487, false);
+    for _ in 0..1200 {
+        ctx.adjust_bitrate_with_capacity(0, u32::MAX).unwrap();
+    }
+    assert_eq!(packet(&mut ctx, 487).unwrap().len(), 486);
+    ctx.set_max_bitrate_inx(6).unwrap();
+    for _ in 0..610 {
+        ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 500);
+    assert_eq!(packet(&mut ctx, 487).unwrap().len(), 314);
+}
+
+#[test]
+fn capacity_fits_even_frames_at_each_sample_rate() {
+    for rate in [44100, 48000, 96000, 192000] {
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(
+            rate,
+            16,
+            LHDC_QUALITY_AUTO,
+            LHDC_FRAME_5MS,
+            665,
+            LHDC_ENC_INTERVAL_20MS,
+            false,
+        )
+        .unwrap();
+        let samples = if rate == 44100 { 240 } else { rate / 200 };
+        let pcm = vec![0; samples as usize * 4];
+        for bytes in [534, 533, 473, 418, 367] {
+            let capacity = bytes * 8 * rate / samples;
+            for _ in 0..610 {
+                ctx.adjust_bitrate_with_capacity(0, capacity).unwrap();
+            }
+            let mut out = [0; 665];
+            let (mut size, mut frames) = (0, 0);
+            ctx.enc_process(&pcm, &mut out, &mut size, &mut frames)
+                .unwrap();
+            assert_eq!(frames, 1);
+            assert_eq!(size, bytes & !1, "{rate} Hz, {capacity} bps");
+        }
+    }
+}
+
+#[test]
+fn falling_capacity_does_not_hide_a_backlog() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+    for _ in 0..1200 {
+        ctx.adjust_bitrate_with_capacity(0, 880_000).unwrap();
+    }
+    for capacity in [
+        850_000, 840_000, 830_000, 820_000, 810_000, 800_000, 790_000, 780_000,
+    ] {
+        ctx.adjust_bitrate_with_capacity(12, capacity).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 160);
+}

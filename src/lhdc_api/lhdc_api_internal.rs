@@ -48,6 +48,7 @@ const LHDC_ENC_IN_QUALITY_MAX_BITRATE: Quality = 12;
 const LHDC_ENC_IN_QUALITY_HIGH5: Quality = 12;
 const LHDC_ENC_IN_QUALITY_HIGH2: Quality = 9;
 const LHDC_ENC_IN_QUALITY_HIGH: Quality = 7;
+const LHDC_ENC_IN_QUALITY_MID: Quality = 6;
 const LHDC_ENC_IN_QUALITY_LOW: Quality = 5;
 const LHDC_ENC_IN_QUALITY_LOW0: Quality = 0;
 
@@ -1021,8 +1022,27 @@ pub(super) fn adjust_with_capacity(
     let ceiling = lhdc
         .ceiling_for_bytes(budget)
         .ok_or(Error::InvalidInputParam)?;
-    if lhdc.target_bitrate_bps > lhdc.bitrate_table[ceiling as usize] * 1000 {
-        lhdcv5_encoder_set_target_bitrate_inx(lhdc, ceiling)?;
+    let mid = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_MID as usize] * 1000;
+    let high = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_HIGH as usize] * 1000;
+    let mut limit = lhdc.bitrate_table[ceiling as usize] * 1000;
+    if ceiling == LHDC_ENC_IN_QUALITY_MID && lhdc.max_bitrate_inx >= LHDC_ENC_IN_QUALITY_HIGH {
+        // Invert the frame layout without counting the header or an odd trailing byte.
+        let per_channel = (budget.min(u64::from(lhdc.host_mtu_size)) - 2) / 2;
+        let payload =
+            per_channel * 16 * u64::from(lhdc.sample_rate) / u64::from(lhdc.samples_per_frame);
+        limit = mid.max(payload as u32);
+    }
+    if lhdc.target_bitrate_bps > limit {
+        lhdcv5_encoder_set_bitrate_bps(lhdc, limit)?;
+        // Repeated capacity cuts must not erase the queue history.
+        lhdc.abr.up_bitrate_cnt = 0;
+    } else if queue_len == 0
+        && lhdc.abr.up_bitrate_cnt >= ABR_UP_RATE_TIME_CNT
+        && (mid..high).contains(&lhdc.target_bitrate_bps)
+        && lhdc.target_bitrate_bps < limit
+    {
+        // An intermediate target rounds up to HIGH in the index-based controller.
+        lhdcv5_encoder_set_bitrate_bps(lhdc, limit.min(high))?;
         lhdc.abr.reset_abr_counters();
     }
     // Explicit transport feedback permits probing beyond the queue-only ladder.
