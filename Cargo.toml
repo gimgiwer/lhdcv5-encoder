@@ -1,11 +1,11 @@
 [package]
-name = "lhdcv5"
+name = "lhdcv5-encoder"
 version = "0.1.0"
 rust-version = "1.82"
 edition = "2021"
 description = "LHDC v5 Bluetooth A2DP encoder with lossless and hybrid VBR support"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/gimgiwer/lhdcv5-lossless-rs"
+repository = "https://github.com/gimgiwer/lhdcv5-encoder"
 build = "build.rs"
 
 [dependencies]
@@ -15,6 +15,7 @@ thiserror = "2.0.11"
 zerocopy = { version = "0.8.14", features = ["derive"] }
 
 [lib]
+name = "lhdcv5"
 crate-type = ["cdylib", "rlib", "staticlib"]
 
 [profile.dev]

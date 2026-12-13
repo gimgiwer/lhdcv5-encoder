@@ -1,4 +1,4 @@
-# lhdcv5
+# lhdcv5-encoder
 
 Rust implementation of the LHDC v5 Bluetooth A2DP encoder with lossless (`LLESS`) and uncompressed raw (`LLESS_RAW`) support, hybrid VBR/ABR switching, and a PipeWire/AOSP-compatible `liblhdcv5.so` C ABI.
 

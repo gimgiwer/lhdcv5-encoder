@@ -48,7 +48,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lhdcv5"
+name = "lhdcv5-encoder"
 version = "0.1.0"
 dependencies = [
  "env_logger",
