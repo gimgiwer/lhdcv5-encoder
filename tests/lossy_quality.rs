@@ -1737,8 +1737,7 @@ fn attack_noise_before_onset() {
     }
 }
 
-#[test]
-fn stereo_side_survives_shared_bass() {
+fn shared_bass_fixture() -> (Vec<i32>, StreamParams, usize, usize) {
     let frames = 80;
     let n = 240;
     let mut pcm = Vec::new();
@@ -1755,6 +1754,53 @@ fn stereo_side_survives_shared_bass() {
         raw_mode: false,
         lossless_enable: false,
     };
+    (pcm, params, frames, n)
+}
+
+#[test]
+fn stereo_side_survives_frame_by_frame_rate_changes() {
+    let (pcm, params, frames, n) = shared_bass_fixture();
+    let rates = [256_000, 259_200, 400_000, 656_000, 899_200, 320_000];
+    let mut ctx = EncContext::new(2, 48000, 50, 0).unwrap();
+    lhdc_enc_init(2, 24, 48000, 50, rates[0], &mut ctx).unwrap();
+    let mut packets = Vec::new();
+    let mut packet = [0; 4096];
+    for (frame, rate) in rates.into_iter().cycle().take(frames).enumerate() {
+        lhdc_enc_set_bitrate(rate, &mut ctx).unwrap();
+        let mut size = 0;
+        lhdc_enc_encode(
+            &mut frame_planar(&pcm, n, frame),
+            &mut packet,
+            &mut size,
+            &mut ctx,
+        );
+        assert_eq!(size as usize, 2 + 2 * expected_lossy_ch_bytes(48000, rate));
+        packets.push(packet[..size as usize].to_vec());
+    }
+    let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
+    let [left, right] = LossyStreamDecoder::new(params, RefineMode::Standard)
+        .decode_frames(&refs)
+        .unwrap();
+    assert_eq!(left.len(), frames * n - 96);
+    assert_eq!(right.len(), left.len());
+    for (frame, (l, r)) in left.chunks(n).zip(right.chunks(n)).enumerate() {
+        let reference: Vec<_> = pcm[frame * 2 * n..][..2 * l.len()]
+            .chunks_exact(2)
+            .map(|pair| pair[0] - pair[1])
+            .collect();
+        let side: Vec<_> = l.iter().zip(r).map(|(a, b)| a - b).collect();
+        let snr = global_snr_db(&reference, &side);
+        let floor = if frame == 0 { 40.0 } else { 68.0 };
+        assert!(
+            snr >= floor,
+            "frame {frame} side SNR {snr} dB below {floor} dB"
+        );
+    }
+}
+
+#[test]
+fn stereo_side_survives_shared_bass() {
+    let (pcm, params, frames, n) = shared_bass_fixture();
     for (bitrate, floor) in [
         (256_000, 63.0),
         (320_000, 67.0),
