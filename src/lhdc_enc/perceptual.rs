@@ -548,16 +548,54 @@ fn masking_to_target_shifts(
     out
 }
 
+fn protect_weak_treble(
+    targets: &mut PerceptualTargets,
+    feat: &BandFeatures,
+    seg: &SegmentSettings,
+) {
+    // A band straddling 20 kHz can be masked almost entirely by its upper bins.
+    // Inside the passband, restrict the adjustment to weak tonal components.
+    const MIN_SHIFT: f32 = 200.0; // About 4.7 dB in Q8 octaves.
+    for (s, band) in seg.segment_offset[..=seg.segment_num]
+        .windows(2)
+        .enumerate()
+    {
+        // At 48 kHz and 5 ms, each MDCT bin spans 100 Hz.
+        if band[0] >= 200 {
+            break;
+        }
+        if band[1] < 160 || targets.weights[s] == 0.0 {
+            continue;
+        }
+        let edge = band[1] >= 200;
+        let limit = if edge { 1e-3 } else { 1e-5 };
+        let weak = (1.0 - feat.pwr_norm[s] / (feat.total_energy * limit)).max(0.0) as f32;
+        let tonal = ((feat.offset_db[s] - 6.0) / 3.0).clamp(0.0, 1.0);
+        let mix = if edge { weak } else { weak * tonal };
+        let shift = &mut targets.target_sft[s];
+        *shift += (MIN_SHIFT - *shift).max(0.0) * mix;
+        targets.weights[s] = targets.weights[s].max(mix);
+    }
+}
+
+fn use_low_rate_shaping(ebuffer: &EncoderWorkspace) -> bool {
+    ebuffer.khz == 48_000
+        && ebuffer.pixel_num == 240
+        && (80..=100).contains(&ebuffer.enc_pixel_size_byte)
+}
+
 /// Computes perceptual `target_sft` (in Q8 octaves) and band importance weights
 /// for `0..active_bands`.
 fn compute_perceptual_target(
     ws: &PerceptualWorkspace,
-    seg: &SegmentSettings,
-    raw_mdct: &[i32],
-    pixel_num: usize,
+    ebuffer: &mut EncoderWorkspace,
+    channel: usize,
     bpb: f32,
-    ch_state: &mut ChannelState,
+    strength: f32,
 ) -> PerceptualTargets {
+    let seg = &ebuffer.segment_setting;
+    let pixel_num = ebuffer.pixel_num as usize;
+    let raw_mdct = &ws.raw_mdct[channel][..pixel_num];
     if ws.active_bands == 0 {
         return PerceptualTargets {
             target_sft: [0.0; MAX_BANDS],
@@ -566,8 +604,20 @@ fn compute_perceptual_target(
     }
     let feat = measure_band_energies_and_sfm(ws, seg, raw_mdct, pixel_num);
     let mut t_final_db = [0.0f32; MAX_BANDS];
-    compute_bark_masking(ws, &feat, ch_state, &mut t_final_db);
-    masking_to_target_shifts(ws, &feat, &t_final_db, bpb)
+    compute_bark_masking(
+        ws,
+        &feat,
+        &mut ebuffer.fdata_ch_buffer[channel],
+        &mut t_final_db,
+    );
+    let mut targets = masking_to_target_shifts(ws, &feat, &t_final_db, bpb);
+    for shift in &mut targets.target_sft {
+        *shift *= strength;
+    }
+    if use_low_rate_shaping(ebuffer) && strength > 0.25 {
+        protect_weak_treble(&mut targets, &feat, seg);
+    }
+    targets
 }
 
 #[derive(Clone, Copy)]
@@ -1346,8 +1396,28 @@ fn bisect_offset_size(
     winner
 }
 
-/// Evaluates `win.offset_size` and `(win.offset_size - 1).max(jump_level_top)` with
-/// `init_bn_wire` refinement, avoiding duplicate evaluation when at `jump_level_top`.
+// The decoder spends leftover bits on nonzero bins from DC upwards. A slightly
+// coarser scale can therefore give lower error after refinement.
+fn refined_error(ws: &PerceptualWorkspace, cutoff: usize, level: f32, mut spare: i32) -> f64 {
+    let level_q30 = (level * (1 << 30) as f32) as u64;
+    let level = f64::from(level);
+    let mut error = 0.0;
+    for (&sample, &q) in ws.shifted_mdct[..cutoff]
+        .iter()
+        .zip(ws.q_abs[..cutoff].iter().rev())
+    {
+        let x = f64::from(sample.unsigned_abs()) * level;
+        let mut reconstructed = f64::from(q);
+        if q != 0 && spare > 0 {
+            let down = u64::from(sample.unsigned_abs()) * level_q30 < (u64::from(q) << 30);
+            reconstructed += if down { -0.25 } else { 0.25 };
+            spare -= 1;
+        }
+        error += (x - reconstructed).powi(2);
+    }
+    error / (level * level)
+}
+
 fn refine_winning_offset(
     ws: &mut PerceptualWorkspace,
     ebuffer: &mut EncoderWorkspace,
@@ -1357,13 +1427,15 @@ fn refine_winning_offset(
     enc_pixel_size_bits: i32,
     win: WinnerParams,
 ) -> WinnerParams {
-    let probe_start = (win.offset_size - 1).max(jump_level_top);
+    let low_rate = use_low_rate_shaping(ebuffer);
+    let last = if low_rate {
+        (win.offset_size + 2).min(511)
+    } else {
+        win.offset_size
+    };
     let mut best_probe = win;
-    for i in 0..2usize {
-        if i == 1 && probe_start >= win.offset_size {
-            break;
-        }
-        let probe_off = if i == 0 { win.offset_size } else { probe_start };
+    let mut best_score = f64::INFINITY;
+    for probe_off in (win.offset_size - 1).max(jump_level_top)..=last {
         let lvl = ebuffer.level_table.level(probe_off);
         let (valid, nz_count) = quantize_shifted_bins(
             &ws.shifted_mdct,
@@ -1383,7 +1455,16 @@ fn refine_winning_offset(
             true,
             true,
         ) {
-            if bits <= enc_pixel_size_bits && probe_off <= best_probe.offset_size {
+            if bits > enc_pixel_size_bits {
+                continue;
+            }
+            let score = if low_rate {
+                refined_error(ws, win.cutoff, lvl, enc_pixel_size_bits - bits)
+            } else {
+                f64::from(probe_off)
+            };
+            if score < best_score {
+                best_score = score;
                 best_probe = WinnerParams {
                     offset_size: probe_off,
                     cutoff: win.cutoff,
@@ -1536,20 +1617,7 @@ where
     let mut cutoff_eff = dynamic_cutoff(ebuffer);
     let bpb = (enc_pixel_size_byte as f32 * 8.0) / (cutoff_eff.max(1) as f32);
 
-    let mut targets = compute_perceptual_target(
-        ws,
-        &ebuffer.segment_setting,
-        &ws.raw_mdct[channel][..pixel_num],
-        pixel_num,
-        bpb,
-        &mut ebuffer.fdata_ch_buffer[channel],
-    );
-
-    if strength != 1.0 {
-        for shift in &mut targets.target_sft {
-            *shift *= strength;
-        }
-    }
+    let targets = compute_perceptual_target(ws, ebuffer, channel, bpb, strength);
     let first_idx = beam_search_adm(
         &ebuffer.segment_setting,
         active_bands,
@@ -1622,6 +1690,17 @@ where
 mod tests {
     use super::*;
     use crate::lhdc_enc::lhdc_enc_workspace::EncoderWorkspace;
+
+    #[test]
+    fn refinement_spends_bits_from_dc_and_skips_zero_bins() {
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        ws.shifted_mdct[..4].copy_from_slice(&[0, -7, 5, 8]);
+        ws.q_abs[..4].copy_from_slice(&[2, 1, 2, 0]);
+        assert_eq!(refined_error(&ws, 4, 0.25, 0), 2.0);
+        assert_eq!(refined_error(&ws, 4, 0.25, 1), 1.0);
+        assert_eq!(refined_error(&ws, 4, 0.25, 2), 0.0);
+        assert_eq!(refined_error(&ws, 4, 0.25, 3), 1.0);
+    }
 
     #[test]
     fn stereo_shaping_preserves_mono_and_tracks_shared_energy() {

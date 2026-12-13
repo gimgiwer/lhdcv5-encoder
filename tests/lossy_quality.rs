@@ -1779,3 +1779,53 @@ fn stereo_side_survives_shared_bass() {
         );
     }
 }
+
+#[test]
+fn weak_treble_survives_a_dense_low_band() {
+    let frames = 120;
+    let n = 240;
+    let mut pcm = Vec::with_capacity(frames * n * 2);
+    let mut treble = Vec::with_capacity(frames * n);
+    for i in 0..frames * n {
+        let phase = 2.0 * PI * i as f64 / 48_000.0;
+        let mut mid = 0.0;
+        for partial in 0..60 {
+            let frequency = 80.0 * 90f64.powf(partial as f64 / 59.0);
+            mid += (phase * frequency + (partial * partial) as f64).sin()
+                * 0.08
+                * (80.0 / frequency).powf(0.45);
+        }
+        let side = 0.05 * (phase * 300.0).sin() + 0.025 * (phase * 2230.0).sin();
+        let tone = 0.00038 * (phase * 18_200.0).sin();
+        treble.push(tone);
+        for sample in [mid + side + tone, mid - side + tone] {
+            pcm.push((sample * 8_388_607.0).round() as i32);
+        }
+    }
+    let params = StreamParams {
+        sr: 48000,
+        bps: 24,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: false,
+    };
+    for bitrate in [256_000, 320_000] {
+        let encoded = encode_lossy_rust(48000, 24, bitrate, &pcm, frames, n);
+        let refs: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
+        let [left, right] = LossyStreamDecoder::new(params, RefineMode::Standard)
+            .decode_frames(&refs)
+            .unwrap();
+        // Project onto the input tone so additional treble noise cannot hide a dropout.
+        let mut original = 0.0;
+        let mut decoded = 0.0;
+        for i in n..(frames - 1) * n {
+            original += treble[i] * f64::from(pcm[2 * i] + pcm[2 * i + 1]);
+            decoded += treble[i] * f64::from(left[i] + right[i]);
+        }
+        let gain = decoded / original;
+        assert!(
+            (0.8..1.2).contains(&gain),
+            "{bitrate} bps treble gain {gain}"
+        );
+    }
+}
