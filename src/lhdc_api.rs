@@ -245,10 +245,10 @@ impl Context {
         if self.enc_type != 1 {
             return Err(Error::InvalidCodec);
         }
+        self.enc.abr.reset_counters();
         let target_inx = if self.enc.abr.is_lless_enabled == 1 && self.enc.abr.is_lless_on == 1 {
             LHDC_VBR_DEFAULT_BITRATE_INX
         } else {
-            self.enc.abr.reset_to_default_stage();
             self.enc.abr.abr_default_bitrate_inx
         };
         let clamped = target_inx.clamp(self.enc.min_bitrate_inx, self.enc.auto_ceiling());

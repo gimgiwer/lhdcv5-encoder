@@ -110,6 +110,10 @@ In lossy AUTO mode a nonempty queue starts a four-reading window. Each reading c
 
 Queue-only recovery probes one extra byte per channel after four empty readings below LOW or ten at higher rates. With a transport budget the encoder lowers the target immediately when a frame would exceed the budget. It waits for 100 clear readings below LOW or when there is at least 1/12 additional headroom above MID, and 300 otherwise. An increase of more than one payload step over the preceding capacity estimate is capped at that earlier estimate. The current estimate can still lower the target. An upward move from below MID stops at MID first. The packetizer applies changes at packet boundaries.
 
+With lossless enabled, AUTO uses the same queue filter and byte steps while recovering to LOW. At 48 and 96 kHz it waits for 300 clear readings at or above LOW before requesting a supported lossless tier on the next clear tick. At 44.1 kHz AUTO stays lossy and can probe up to one byte per channel below the HIGH frame size.
+
+In active lossless mode a nonempty queue starts a four-reading window. Each reading contributes at most 12 packets. A total of 24 or more switches the target back to LOW on the next tick. Resetting ABR clears both the queue history and the lossless statistics.
+
 Lossless promotion requires explicit opt-in, a supported format, and room for a complete HIGH frame under both the quality limit and MTU. Only enable it for a receiver known to decode lossless frames. The queue length does not measure available link throughput. If a transport already controls the bitrate, use its controller with the bitrate setters and leave the library's AUTO loop idle.
 
 ### 2.1 `lhdcv5_abr_para_t` state fields

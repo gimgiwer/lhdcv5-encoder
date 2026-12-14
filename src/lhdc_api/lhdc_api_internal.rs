@@ -65,8 +65,6 @@ const VBR_UP_LOSSY_RATIO_THRESHOLD: u32 = 0;
 const VBR_DOWN_LOSSLESS_RATIO_THRESHOLD: u32 = 100;
 const VBR_DEMOTE_TO_LOSSY_QLENGTH_THRESHOLD: u32 = 5;
 
-static ABR_RATES: [u32; 6] = [1, 2, 3, 4, 5, 6];
-static ABR_HIGH_SAMPLE_RATES: [u32; 4] = [3, 4, 5, 6];
 type MtuSize = u32;
 const LHDC_ENC_IN_MTU_MAX: MtuSize = 8192;
 const LHDC_ENC_IN_MTU_2MBPS: MtuSize = 660;
@@ -94,13 +92,10 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub struct AbrVbrState {
-    pub abr_table: &'static [u32],
-    pub abr_table_index: usize,
     pub abr_default_bitrate_inx: u32,
     pub abr_max_bitrate_inx: u32,
     pub up_bitrate_cnt: u32,
     previous_capacity_limit: Option<u32>,
-    pub up_bitrate_sum: u32,
     pub dn_bitrate_cnt: u32,
     pub dn_bitrate_sum: u32,
     pub lless_up_bitrate_sum: u32,
@@ -127,13 +122,10 @@ impl Default for AbrVbrState {
 impl AbrVbrState {
     pub fn new() -> Self {
         Self {
-            abr_table: &ABR_RATES,
-            abr_table_index: ABR_RATES.len() - 1,
             abr_default_bitrate_inx: LHDC_ENC_IN_QUALITY_LOW,
             abr_max_bitrate_inx: LHDC_ENC_IN_QUALITY_MAX_BITRATE,
             up_bitrate_cnt: 0,
             previous_capacity_limit: None,
-            up_bitrate_sum: 0,
             dn_bitrate_cnt: 0,
             dn_bitrate_sum: 0,
             lless_up_bitrate_sum: 0,
@@ -152,29 +144,24 @@ impl AbrVbrState {
         }
     }
 
-    pub fn configure_table(&mut self, sample_rate: u32, is_lless_enabled: bool) {
-        self.abr_table = if !is_lless_enabled && matches!(sample_rate, 96000 | 192000) {
-            &ABR_HIGH_SAMPLE_RATES
+    // Start with the first nonempty reading and act on the next tick after a full window.
+    fn observe_backlog(&mut self, queue: u32, cap: u32) -> u32 {
+        let previous = if self.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
+            self.dn_bitrate_cnt = 0;
+            std::mem::take(&mut self.dn_bitrate_sum)
         } else {
-            &ABR_RATES
+            0
         };
-        self.abr_table_index = self.abr_table.len() - 1;
-        self.reset_counters();
-    }
-
-    pub fn reset_to_default_stage(&mut self) {
-        self.abr_table_index = self
-            .abr_table
-            .iter()
-            .position(|&inx| inx >= self.abr_default_bitrate_inx)
-            .unwrap_or(self.abr_table.len() - 1);
-        self.reset_abr_counters();
+        if queue != 0 || self.dn_bitrate_cnt != 0 {
+            self.dn_bitrate_sum += queue.min(cap);
+            self.dn_bitrate_cnt += 1;
+        }
+        previous
     }
 
     pub fn reset_abr_counters(&mut self) {
         self.up_bitrate_cnt = 0;
         self.previous_capacity_limit = None;
-        self.up_bitrate_sum = 0;
         self.dn_bitrate_cnt = 0;
         self.dn_bitrate_sum = 0;
     }
@@ -445,7 +432,7 @@ impl Parameters {
         let active = is_lossless_enable && lossless_capable;
         self.abr.is_lless_enabled = if is_lossless_enable { 1 } else { 0 };
         self.abr.is_lless_raw = 0;
-        self.abr.configure_table(sampling_freq, active);
+        self.abr.reset_counters();
         self.bitrate_table = select_bitrate_table(sampling_freq, bits_per_sample, active);
         self.quality_status = bitrate_inx;
         if bitrate_inx < LHDC_ENC_IN_QUALITY_AUTO {
@@ -458,7 +445,6 @@ impl Parameters {
                 .abr_default_bitrate_inx
                 .clamp(self.min_bitrate_inx, self.max_bitrate_inx);
             self.last_bitrate = self.bitrate_table[tmp_bitrate_inx as usize];
-            self.abr.reset_to_default_stage();
         }
         let lless_on = is_lossless_enable
             && lossless_capable
@@ -631,7 +617,7 @@ impl Parameters {
             .unwrap_or(LHDC_ENC_IN_QUALITY_LOW)
             .min(LHDC_ENC_IN_QUALITY_MAX_BITRATE);
         self.bitrate_table = select_bitrate_table(self.sample_rate, self.bits_per_sample, active);
-        self.abr.configure_table(self.sample_rate, active);
+        self.abr.reset_counters();
 
         if !active {
             self.set_lossless_on(false);
@@ -1058,26 +1044,57 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
     let mid = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_MID as usize] * 1000;
     let low = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_LOW as usize] * 1000;
     let current = lhdc.target_bitrate_bps;
+    let step = 16 * lhdc.sample_rate / lhdc.samples_per_frame;
+    let promotion = lhdc
+        .lhdc_enc
+        .lossless_enable
+        .then(|| lhdc.auto_ceiling())
+        .filter(|&ceiling| ceiling >= LHDC_ENC_IN_QUALITY_HIGH);
+    // Keep the full clean interval at LOW before switching packet formats.
+    let waiting = promotion.is_some() && matches!(lhdc.sample_rate, 48000 | 96000);
+    let limit = if waiting {
+        limit.min(current.max(low))
+    } else if promotion.is_some() {
+        // At 44.1 kHz AUTO stays lossy even when manual lossless is available.
+        let high = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_HIGH as usize] * 1000;
+        limit.min(((high / step - 1) * step).max(minimum))
+    } else {
+        limit
+    };
     let mut target = current.min(limit);
     let abr = &mut lhdc.abr;
-    if abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
-        let backlog = abr.dn_bitrate_sum;
-        let samples = abr.dn_bitrate_cnt;
-        abr.dn_bitrate_cnt = 0;
-        abr.dn_bitrate_sum = 0;
-        if backlog >= samples {
-            let floor = lhdc.bitrate_table[abr.abr_table[0] as usize] * 1000;
-            let reduced = if backlog > ABR_DOWN_QUEUE_LENGTH_THRESHOLD * samples {
-                floor
+    let backlog = abr.observe_backlog(queue_len, ABR_DOWN_QUEUE_LENGTH_THRESHOLD + 1);
+    if backlog >= ABR_DOWN_RATE_TIME_CNT {
+        let floor_index =
+            if !lhdc.lhdc_enc.lossless_enable && matches!(lhdc.sample_rate, 96000 | 192000) {
+                3
             } else {
-                (current * 4 / 5).max(floor)
+                1
             };
-            target = target.min(reduced.max(minimum));
-            abr.up_bitrate_cnt = 0;
-        }
+        let floor = lhdc.bitrate_table[floor_index] * 1000;
+        let reduced = if backlog > ABR_DOWN_QUEUE_LENGTH_THRESHOLD * ABR_DOWN_RATE_TIME_CNT {
+            floor
+        } else {
+            (current * 4 / 5).max(floor)
+        };
+        // Back off a pending promotion before the current packet flushes.
+        let reduced = if lhdc.pending_lossless_on == Some(true) {
+            reduced.min(mid)
+        } else {
+            reduced
+        };
+        target = target.min(reduced.max(minimum));
+        abr.up_bitrate_cnt = 0;
+    }
+    let ready = queue_len == 0 && current >= low && abr.up_bitrate_cnt >= ABR_UP_RATE_TIME_CNT;
+    if let Some(ceiling) = promotion.filter(|_| waiting && ready) {
+        let index = LHDC_ENC_IN_QUALITY_HIGH2.clamp(lhdc.min_bitrate_inx, ceiling);
+        lhdcv5_encoder_set_target_bitrate_inx(lhdc, index)?;
+        lhdc.abr.reset_counters();
+        lhdc.apply_or_defer_lossless_on(true);
+        return Ok(());
     }
     if queue_len == 0 && current < limit {
-        let step = 16 * lhdc.sample_rate / lhdc.samples_per_frame;
         let (wait, next) = if budget.is_some() {
             // Allow one payload step of jitter, but never jump to an isolated high estimate.
             let previous = abr.previous_capacity_limit.unwrap_or(current);
@@ -1123,86 +1140,15 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
             abr.up_bitrate_cnt = 0;
         }
     }
-    abr.up_bitrate_cnt = if queue_len == 0 && target < limit {
+    abr.up_bitrate_cnt = if queue_len == 0 && (target < limit || waiting) {
         abr.up_bitrate_cnt + 1
     } else {
         0
     };
     abr.previous_capacity_limit = budget.map(|_| limit);
-    // Anchor the window to the first backlog. A lone spike must contribute
-    // less than one packet to the four-sample mean, regardless of its size.
-    if queue_len != 0 || abr.dn_bitrate_cnt != 0 {
-        let sample = queue_len.min(ABR_DOWN_QUEUE_LENGTH_THRESHOLD + 1);
-        abr.dn_bitrate_sum = abr.dn_bitrate_sum.saturating_add(sample);
-        abr.dn_bitrate_cnt += 1;
-    }
     if target != current {
         lhdcv5_encoder_set_bitrate_bps(lhdc, target)?;
     }
-    Ok(())
-}
-
-fn await_lossless_promotion(
-    lhdc: &mut Parameters,
-    queue_len: u32,
-    ceiling: u32,
-    table: &[u32],
-) -> Result<()> {
-    let current = lhdcv5_encoder_get_bitrate_inx(lhdc.last_bitrate, lhdc.bitrate_table)?;
-    if lhdc.abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
-        let avg_q = lhdc.abr.dn_bitrate_sum / lhdc.abr.dn_bitrate_cnt;
-        lhdc.abr.dn_bitrate_cnt = 0;
-        lhdc.abr.dn_bitrate_sum = 0;
-        if avg_q > 0 {
-            let stage = if avg_q > ABR_DOWN_QUEUE_LENGTH_THRESHOLD {
-                0
-            } else {
-                table
-                    .partition_point(|&rate| rate < current)
-                    .saturating_sub(1)
-            };
-            let target = table[stage].clamp(lhdc.min_bitrate_inx, ceiling);
-            if target < current {
-                lhdcv5_encoder_set_target_bitrate_inx(lhdc, target)?;
-            }
-            lhdc.abr.abr_table_index = stage.min(lhdc.abr.abr_table.len() - 1);
-            lhdc.abr.reset_abr_counters();
-        }
-    }
-
-    let recovery = if current < LHDC_ENC_IN_QUALITY_LOW {
-        ABR_RECOVERY_TICKS
-    } else {
-        ABR_UP_RATE_TIME_CNT
-    };
-    if queue_len == 0 && lhdc.abr.up_bitrate_cnt >= recovery {
-        let promote = lhdc.lhdc_enc.lossless_enable
-            && matches!(lhdc.sample_rate, 48000 | 96000)
-            && current >= LHDC_ENC_IN_QUALITY_LOW
-            && ceiling >= LHDC_ENC_IN_QUALITY_HIGH;
-        if promote {
-            lhdcv5_encoder_set_target_bitrate_inx(lhdc, LHDC_ENC_IN_QUALITY_HIGH2.min(ceiling))?;
-            lhdc.abr.reset_counters();
-            lhdc.apply_or_defer_lossless_on(true);
-            return Ok(());
-        }
-        if let Some(stage) = table
-            .iter()
-            .position(|&rate| rate > current && rate <= ceiling)
-        {
-            lhdcv5_encoder_set_target_bitrate_inx(lhdc, table[stage])?;
-            lhdc.abr.abr_table_index = stage.min(lhdc.abr.abr_table.len() - 1);
-        }
-        lhdc.abr.reset_abr_counters();
-    }
-
-    if queue_len > 0 {
-        lhdc.abr.up_bitrate_cnt = 0;
-    } else {
-        lhdc.abr.up_bitrate_cnt += 1;
-    }
-    lhdc.abr.dn_bitrate_sum = lhdc.abr.dn_bitrate_sum.saturating_add(queue_len);
-    lhdc.abr.dn_bitrate_cnt += 1;
     Ok(())
 }
 
@@ -1212,46 +1158,23 @@ pub fn lhdcv5_encoder_adjust_bitrate(lhdc: &mut Parameters, queue_len: u32) -> R
     }
 
     if lhdc.abr.is_lless_on != 1 {
-        if lhdc.lhdc_enc.lossless_enable {
-            let ceiling = lhdc.auto_ceiling();
-            if ceiling >= LHDC_ENC_IN_QUALITY_HIGH {
-                return await_lossless_promotion(lhdc, queue_len, ceiling, lhdc.abr.abr_table);
-            }
-        }
         return adjust_lossy(lhdc, queue_len, None);
     }
 
-    if lhdc.abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
-        let avg_q = lhdc.abr.dn_bitrate_sum / lhdc.abr.dn_bitrate_cnt;
-        lhdc.abr.dn_bitrate_cnt = 0;
-        lhdc.abr.dn_bitrate_sum = 0;
-
-        if avg_q > VBR_DEMOTE_TO_LOSSY_QLENGTH_THRESHOLD {
-            let demote_stage = lhdc
-                .abr
-                .abr_table
-                .iter()
-                .position(|&inx| inx >= LHDC_ENC_IN_QUALITY_LOW)
-                .unwrap_or(0);
-            let demote_inx =
-                LHDC_ENC_IN_QUALITY_LOW.clamp(lhdc.min_bitrate_inx, lhdc.max_bitrate_inx);
-            lhdcv5_encoder_set_target_bitrate_inx(lhdc, demote_inx)?;
-            lhdc.abr.abr_table_index = demote_stage;
-            lhdc.abr.reset_counters();
-            lhdc.apply_or_defer_lossless_on(false);
-            return Ok(());
-        }
-    } else if lhdc.abr.is_lless_raw == 1 {
+    // Two heavy readings can demote VBR, one outlier cannot.
+    let threshold = (VBR_DEMOTE_TO_LOSSY_QLENGTH_THRESHOLD + 1) * ABR_DOWN_RATE_TIME_CNT;
+    if lhdc.abr.observe_backlog(queue_len, threshold / 2) >= threshold {
+        let demote_inx = LHDC_ENC_IN_QUALITY_LOW.clamp(lhdc.min_bitrate_inx, lhdc.max_bitrate_inx);
+        lhdcv5_encoder_set_target_bitrate_inx(lhdc, demote_inx)?;
+        lhdc.abr.reset_counters();
+        lhdc.apply_or_defer_lossless_on(false);
+        return Ok(());
+    }
+    if lhdc.abr.is_lless_raw == 1 {
         lhdcv5_encoder_vbr_plus_process(lhdc)?;
     } else {
         lhdcv5_encoder_vbr_process(lhdc)?;
     }
 
-    if queue_len > 0 {
-        lhdc.abr.up_bitrate_sum = lhdc.abr.up_bitrate_sum.saturating_add(queue_len);
-        lhdc.abr.dn_bitrate_sum = lhdc.abr.dn_bitrate_sum.saturating_add(queue_len);
-    }
-    lhdc.abr.up_bitrate_cnt = lhdc.abr.up_bitrate_cnt.wrapping_add(1);
-    lhdc.abr.dn_bitrate_cnt = lhdc.abr.dn_bitrate_cnt.wrapping_add(1);
     Ok(())
 }
