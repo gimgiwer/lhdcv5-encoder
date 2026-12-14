@@ -71,7 +71,7 @@ Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `
 - `lhdcv5BT_init_encoder` uses the 7-parameter AOSP/PipeWire layout and interprets the 7th slot (`is_lossless_enable`) directly (`0` preserves lossy-only encoding).
 - `lhdcv5BT_init_encoder_ex` takes eight arguments. The streaming encoder currently accepts only `frame_duration = 50` (5 ms). The packet interval can be 10 or 20 ms.
 - `lhdcv5BT_set_bitrate_bps` sets continuous bps targets clamped to `[table[min]*1000, table[max]*1000]` (preserving `lhdcv5BT_get_bitrate` in kbps) and defers frame-size/packetizer and lossless transitions to packet boundaries.
-- In lossy AUTO, call `lhdcv5BT_adjust_bitrate_with_capacity` on each feedback tick with the available LHDC throughput in bits per second after subtracting transport overhead. The encoder accounts for the two-byte LHDC header and fits equal channel payloads across the negotiated bitrate range. At 48 kHz with a 780,000 bit/s budget and a 665-byte MTU, a 5 ms frame can use 486 bytes (777,600 bit/s). Changes take effect at packet boundaries. With queue feedback alone, lossy AUTO probes one more byte per channel every four clear ticks below LOW and every ten thereafter. Each step adds 3,200 bit/s at 48 kHz or 2,940 bit/s at 44.1 kHz. Congestion can cut the rate immediately by multiple steps. Lossless promotion still requires a full supported tier.
+- In lossy AUTO, call `lhdcv5BT_adjust_bitrate_with_capacity` on each feedback tick with the available LHDC throughput in bits per second after subtracting transport overhead. The encoder accounts for the two-byte LHDC header and fits equal channel payloads across the negotiated bitrate range. At 48 kHz with a 780,000 bit/s budget and a 665-byte MTU, a 5 ms frame can use 486 bytes (777,600 bit/s). Changes take effect at packet boundaries. With queue feedback alone, lossy AUTO probes one more byte per channel every four clear ticks below LOW and every ten thereafter. Each step adds 3,200 bit/s at 48 kHz or 2,940 bit/s at 44.1 kHz. An isolated queue spike pauses recovery. Sustained congestion cuts the rate, and a smaller transport budget takes effect at the next packet boundary. See [AUTO policy](docs/INTEGRATION_SPEC.md#rust-auto-policy). Lossless promotion still requires a full supported tier.
 - Lossless and MTU controls: `lhdcv5BT_set_lossless_enable`, `lhdcv5BT_get_lossless_status`, `lhdcv5BT_set_lossless_raw_enable`, `lhdcv5BT_get_lossless_raw_enabled`, and `lhdcv5BT_set_current_mtu`.
 - Allocate an output buffer of at least the encoder MTU. With RAW fallback enabled, `lhdcv5BT_encode` reserves space for the largest possible packet before processing PCM, even if the frame eventually compresses. On `LHDC_FRET_BUF_NOT_ENOUGH` (`-11`), retry the same PCM with a larger buffer. The encoder preserves queued frames and signal history.
 - The encoder limits each stereo frame to the MTU, including the two-byte header. `lhdcv5BT_get_bitrate` reports the requested target after bitrate clamping. If a smaller MTU cannot accommodate queued frames plus the next frame, `lhdcv5BT_set_current_mtu` returns an error and keeps the previous MTU. Retry at the next packet boundary.
@@ -86,7 +86,7 @@ Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `
 
 ## Attack protection
 
-The lossy encoder checks eight intervals per channel within each 5 ms frame. A sharp increase in both signal power and first-difference energy after a quiet lead-in reduces the target spectral shifts to one quarter before ADM selection. The detector uses no lookahead and changes no decoder syntax. Below 80 bytes per channel the encoder keeps its usual masking curve because reducing the shifts increased pre-echo in the 160 kbps test.
+The lossy encoder checks eight intervals per channel within each 5 ms frame. A sharp increase in both signal power and first-difference energy after a quiet lead-in reduces the target spectral shifts to one quarter before ADM selection. At 48 kHz with 24-bit input and 101–156 bytes per channel, the encoder uses one eighth instead. The detector uses no lookahead and changes no decoder syntax. Below 80 bytes per channel the encoder keeps its usual masking curve because reducing the shifts increased pre-echo in the 160 kbps test.
 
 The design draws on [CELT transient analysis](https://github.com/xiph/opus/blob/main/celt/celt_encoder.c) and the [review of psychoacoustic models for perceptual coding](https://doi.org/10.3390/app9142854). The thresholds and shaping rule are specific to this encoder.
 
@@ -100,6 +100,22 @@ Run formatting, lints, unit tests, and integration tests:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --release
+```
+
+### Offline lossy measurements
+
+At 48 kHz the encoder scores quantization error after accounting for the refinement bits the decoder can spend. It tries up to two coarser offsets at 80–100 bytes per channel and one at 101–156 bytes. This changes encoder decisions only.
+
+Use a packed stereo s24le clip at 48 kHz. The Rust test reports actual frame bitrate, SNR, Bark-weighted segmental SNR, estimated noise-to-mask ratio and stereo difference SNR at ten targets from 160 through 1000 kbps. It discards incomplete frames and aligns the reference with the decoded output, which lacks the final 96 overlap samples. Frame bitrate includes the two-byte LHDC header. Run the tests on separate tuning and evaluation clips.
+
+```sh
+LHDC_TEST_PCM=/path/to/clip.s24le cargo test --release --test lossy_quality measure_lossy_music -- --ignored --nocapture
+```
+
+For CSV output with ViSQOL-rs 0.4.1 and GstPEAQ, install their command-line tools and FFmpeg and provide the full-band model. The script runs Cargo offline, so build the project first. It resets the codec for each clip, uses temporary PCM and WAV files, and trims 100 ms from each end for the external metrics. ViSQOL uses a mono downmix and PEAQ uses stereo. Use clips of at least one second, ideally several seconds. Scores are objective estimates and do not establish perceptual transparency.
+
+```sh
+python3 tools/measure_music.py --model /path/to/model.txt --visqol /path/to/visqol --peaq /path/to/peaq clips/*.s24le > results.csv
 ```
 
 ### Offline hybrid verification

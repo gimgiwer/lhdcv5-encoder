@@ -22,7 +22,7 @@ use crate::lhdc_enc::lhdc_enc_header::{
 use crate::lhdc_enc::lhdc_enc_workspace::*;
 use crate::lhdc_enc::lossless::{CompressionEffort, LosslessConfig, LosslessEncoder, MAX_CH_BYTES};
 use crate::lhdc_enc::perceptual::{
-    cal_avg_eng, encode_with_shaping, should_protect_attack, stereo_strength, PerceptualWorkspace,
+    cal_avg_eng, encode_with_shaping, shaping_strength, stereo_strength, PerceptualWorkspace,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -410,18 +410,14 @@ fn encode_lossy_channel(
     pcm: &[i32],
     strength: f32,
 ) -> i32 {
-    let attack = should_protect_attack(
-        pcm,
-        fdata_all_buffer.khz,
-        fdata_all_buffer.enc_pixel_size_byte,
-    );
+    let strength = shaping_strength(pcm, fdata_all_buffer, strength);
     encode_with_shaping(
         ws,
         fdata_all_buffer,
         enc_arith_s,
         data_l_out,
         channel,
-        if attack { 0.25 } else { strength },
+        strength,
         lhdc_enc_lossy_nbyte_out_pack,
     )
 }

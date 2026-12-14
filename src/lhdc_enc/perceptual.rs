@@ -28,7 +28,17 @@ pub static JUMP_TABLE: [i32; 64] = [
     2662, 2829, 3002, 3187, 3386, 3603, 3840, 4096,
 ];
 
-pub(crate) fn should_protect_attack(pcm: &[i32], sample_rate: i32, channel_bytes: i32) -> bool {
+pub(crate) fn shaping_strength(pcm: &[i32], enc: &EncoderWorkspace, stereo: f32) -> f32 {
+    if !should_protect_attack(pcm, enc.khz, enc.enc_pixel_size_byte) {
+        stereo
+    } else if enc.resolution == 24 && use_mid_rate_refinement(enc) {
+        0.125
+    } else {
+        0.25
+    }
+}
+
+fn should_protect_attack(pcm: &[i32], sample_rate: i32, channel_bytes: i32) -> bool {
     // Lower budgets need the full masking curve to preserve audible detail.
     if channel_bytes < 80 {
         return false;
@@ -590,6 +600,10 @@ fn protect_weak_treble(
         *shift += (MIN_SHIFT - *shift).max(0.0) * mix;
         targets.weights[s] = targets.weights[s].max(mix);
     }
+}
+
+fn use_mid_rate_refinement(enc: &EncoderWorkspace) -> bool {
+    enc.khz == 48_000 && (101..=156).contains(&enc.enc_pixel_size_byte)
 }
 
 fn use_low_rate_shaping(ebuffer: &EncoderWorkspace) -> bool {
@@ -1434,11 +1448,14 @@ fn refine_winning_offset(
     win: WinnerParams,
 ) -> WinnerParams {
     let low_rate = use_low_rate_shaping(ebuffer);
-    let last = if low_rate {
-        (win.offset_size + 2).min(511)
+    let extra = if low_rate {
+        2
+    } else if use_mid_rate_refinement(ebuffer) {
+        1
     } else {
-        win.offset_size
+        0
     };
+    let last = (win.offset_size + extra).min(511);
     let mut best_probe = win;
     let mut best_score = f64::INFINITY;
     for probe_off in (win.offset_size - 1).max(jump_level_top)..=last {
@@ -1464,7 +1481,7 @@ fn refine_winning_offset(
             if bits > enc_pixel_size_bits {
                 continue;
             }
-            let score = if low_rate {
+            let score = if extra > 0 {
                 refined_error(ws, win.cutoff, lvl, enc_pixel_size_bits - bits)
             } else {
                 f64::from(probe_off)
@@ -1735,6 +1752,26 @@ mod tests {
         assert_eq!(strength, stereo_strength(&right, &left));
         right.iter_mut().step_by(2).for_each(|x| *x = 0);
         assert_eq!(stereo_strength(&left, &right), 1.0);
+    }
+
+    #[test]
+    fn attack_strength_tracks_resolution_and_payload() {
+        let mut enc = EncoderWorkspace::new(96000, 50, 480, 1920, 96);
+        for (rate, bits, bytes, expected) in [
+            (48000, 24, 79, 0.75),
+            (48000, 24, 100, 0.25),
+            (48000, 24, 101, 0.125),
+            (48000, 24, 156, 0.125),
+            (48000, 24, 157, 0.25),
+            (48000, 16, 125, 0.25),
+            (96000, 24, 125, 0.25),
+        ] {
+            assert_eq!(enc.reset(50, rate, bits, 2, bytes), 0);
+            let mut pcm = vec![0; enc.pixel_num as usize];
+            assert_eq!(shaping_strength(&pcm, &enc, 0.75), 0.75);
+            pcm[120] = 32000;
+            assert_eq!(shaping_strength(&pcm, &enc, 0.75), expected);
+        }
     }
 
     #[test]

@@ -65,7 +65,7 @@ fn hz_to_bark(f: f64) -> f64 {
 }
 
 /// Real-input Hann-windowed DFT power spectrum at bins `1..=n/2`.
-fn hann_power_spectrum(samples: &[f64]) -> Vec<f64> {
+fn hann_power_spectrum(samples: &[f64], basis: &[(f64, f64)]) -> Vec<f64> {
     let n = samples.len();
     let half = n / 2;
     let inv_n = 2.0 * PI / n as f64;
@@ -81,9 +81,8 @@ fn hann_power_spectrum(samples: &[f64]) -> Vec<f64> {
     for (k, slot) in pwr.iter_mut().enumerate().skip(1) {
         let mut re = 0.0f64;
         let mut im = 0.0f64;
-        let w_k = inv_n * k as f64;
-        for (i, &x) in windowed.iter().enumerate() {
-            let (s, c) = (w_k * i as f64).sin_cos();
+        let row = &basis[(k - 1) * n..k * n];
+        for (&x, &(s, c)) in windowed.iter().zip(row) {
             re += x * c;
             im -= x * s;
         }
@@ -116,6 +115,11 @@ pub fn compute_quality_metrics(
 
     const NBARK: usize = 24;
     let bin_count = block_len / 2;
+    // Reuse the same DFT basis for both channels and every block.
+    let inv_n = 2.0 * PI / block_len as f64;
+    let basis: Vec<_> = (1..=bin_count)
+        .flat_map(|k| (0..block_len).map(move |i| (inv_n * k as f64 * i as f64).sin_cos()))
+        .collect();
     let df = sr as f64 / block_len as f64;
     let nyq = (sr as f64 * 0.5).min(20_000.0);
     let mut bin_band = vec![None; bin_count + 1];
@@ -178,8 +182,8 @@ pub fn compute_quality_metrics(
                 continue;
             }
 
-            let pr = hann_power_spectrum(&r_norm);
-            let pe = hann_power_spectrum(&e_norm);
+            let pr = hann_power_spectrum(&r_norm, &basis);
+            let pe = hann_power_spectrum(&e_norm, &basis);
 
             let mut band_sig = [0.0f64; NBARK];
             let mut band_err = [0.0f64; NBARK];
@@ -958,6 +962,14 @@ fn capture_baseline_lossy_quality_table() {
                         "{sr}/{bits}b/{kbps}k/{sig_name}: sub-threshold NMR rose to {:.2} dB",
                         m.nmr_db
                     );
+                }
+
+                if sr == 48000 && bits == 24 && sig_name == "transient_drums" {
+                    match kbps {
+                        400 => assert!(m.nmr_db < -3.1 && m.bark_seg_snr_db > 20.5),
+                        500 => assert!(m.nmr_db < -9.1 && m.bark_seg_snr_db > 25.7),
+                        _ => {}
+                    }
                 }
 
                 if sr == 48000
@@ -1953,4 +1965,106 @@ fn invalid_rate_reinitialization_keeps_stream_geometry() {
     }
     lhdc_enc_set_bitrate(48_000, &mut ctx).unwrap();
     assert_eq!(ctx.hdr_s.enc_frm_len_provided, 15);
+}
+
+#[test]
+#[ignore = "set LHDC_TEST_PCM to a 48 kHz stereo s24le file"]
+fn measure_lossy_music() {
+    let raw = std::fs::read(std::env::var_os("LHDC_TEST_PCM").unwrap()).unwrap();
+    let export = std::env::var_os("LHDC_QUALITY_DIR").map(std::path::PathBuf::from);
+    assert_eq!(raw.len() % 6, 0, "incomplete stereo sample");
+    let pcm: Vec<_> = raw
+        .chunks_exact(3)
+        .map(|s| i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8)
+        .collect();
+    let n = 240;
+    let frames = pcm.len() / (2 * n);
+    assert!(frames >= 3);
+    let params = StreamParams {
+        sr: 48000,
+        bps: 24,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: false,
+    };
+    let samples = frames * n - 96;
+    let reference = &pcm[..2 * samples];
+    let left: Vec<_> = reference.iter().step_by(2).copied().collect();
+    let right: Vec<_> = reference.iter().skip(1).step_by(2).copied().collect();
+    let side: Vec<_> = left.iter().zip(&right).map(|(l, r)| l - r).collect();
+    println!("kbps,encoded_bps,snr_db,bark_snr_db,nmr_db,side_snr_db");
+    for kbps in [160, 256, 320, 400, 500, 600, 700, 800, 900, 1000] {
+        let packets = encode_lossy_rust(48000, 24, kbps * 1000, &pcm, frames, n);
+        let bytes: usize = packets.iter().map(Vec::len).sum();
+        let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
+        let [l, r] = LossyStreamDecoder::new(params, RefineMode::Standard)
+            .decode_frames(&refs)
+            .unwrap();
+        assert_eq!((l.len(), r.len()), (samples, samples));
+        let m = compute_quality_metrics(&left, &right, &l, &r, 48000, 24, n);
+        let decoded_side: Vec<_> = l.iter().zip(&r).map(|(l, r)| l - r).collect();
+        let side_snr = global_snr_db(&side, &decoded_side);
+        if let Some(dir) = &export {
+            use std::io::Write;
+            let file = std::fs::File::create_new(dir.join(format!("{kbps}.s24le"))).unwrap();
+            let mut out = std::io::BufWriter::new(file);
+            for (&left, &right) in l.iter().zip(&r) {
+                for sample in [left, right] {
+                    out.write_all(&sample.clamp(-8388608, 8388607).to_le_bytes()[..3])
+                        .unwrap();
+                }
+            }
+            out.flush().unwrap();
+        }
+        println!(
+            "{kbps},{},{:.4},{:.4},{:.4},{side_snr:.4}",
+            bytes * 1600 / frames,
+            m.global_snr_db,
+            m.bark_seg_snr_db,
+            m.nmr_db
+        );
+    }
+}
+
+#[test]
+fn pre_echo_at_every_onset_position_24bit() {
+    let n = 240;
+    let frames = 4 * n + 2;
+    let mut pcm = vec![0; frames * n * 2];
+    let starts: Vec<_> = (0..n).map(|k| (4 * k + 2) * n + k).collect();
+    for (k, &start) in starts.iter().enumerate() {
+        let frequency = 0.14 + 0.97 * k as f64 / n as f64;
+        for i in 0..180 {
+            let t = i as f64;
+            let burst = (t * frequency + 0.4).sin() * (-t / 42.0).exp() * 8388607.0;
+            let pos = 2 * (start + i);
+            pcm[pos] = (0.8 * burst).round() as i32;
+            pcm[pos + 1] = (0.6 * burst).round() as i32;
+        }
+    }
+    let params = StreamParams {
+        sr: 48000,
+        bps: 24,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: false,
+    };
+    for (rate, limit) in [(400_000, 1.74e13), (500_000, 3.99e12)] {
+        let packets = encode_lossy_rust(48000, 24, rate, &pcm, frames, n);
+        let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
+        let channels = LossyStreamDecoder::new(params, RefineMode::Standard)
+            .decode_frames(&refs)
+            .unwrap();
+        let mut pre = 0.0;
+        for channel in channels {
+            for &start in &starts {
+                pre += channel[start - 192..start]
+                    .iter()
+                    .map(|&x| f64::from(x).powi(2))
+                    .sum::<f64>();
+            }
+        }
+        println!("{rate} bps pre-echo energy {pre}");
+        assert!(pre < limit);
+    }
 }
