@@ -59,20 +59,16 @@ fn lhdc_enc_nbyte_out(
         .and_then(|symbols| symbols.split_at_checked(level.valid as usize))
         .ok_or(Error::BadParams)?;
     let mut coder = arith::Encoder::new(enc_arith_base, &mut level.arithmetic_bytes);
-    coder.program(
+    coder.encode_symbols(
+        primary,
         &enc_text.init_fq_tbl_01,
         enc_text.segment_setting.arith_init_0,
-    );
-    for &symbol in primary {
-        coder.symbol_3(u32::from(symbol))?;
-    }
-    coder.program(
+    )?;
+    coder.encode_symbols(
+        extra,
         &enc_text.init_fq_tbl_02,
         enc_text.segment_setting.arith_init_1,
-    );
-    for &symbol in extra {
-        coder.symbol_3(u32::from(symbol))?;
-    }
+    )?;
     level.fdata_q_true_len = coder.clear(bit_outputter)? << 3;
     Ok(())
 }

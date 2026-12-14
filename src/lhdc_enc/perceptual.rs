@@ -1277,16 +1277,16 @@ fn measure_lossy_channel_bits(
         &mut ws.queue2[..limit],
     )?;
     let mut counter = arith::Encoder::new(enc_arith_base, &mut []);
-    counter.program(
+    counter.count_symbols(
+        &ws.queue2[..valid],
         &ebuffer.init_fq_tbl_01,
         ebuffer.segment_setting.arith_init_0,
-    );
-    counter.count_symbols(&ws.queue2[..valid])?;
-    counter.program(
+    )?;
+    counter.count_symbols(
+        &ws.queue2[valid..fdata_q_size],
         &ebuffer.init_fq_tbl_02,
         ebuffer.segment_setting.arith_init_1,
-    );
-    counter.count_symbols(&ws.queue2[valid..fdata_q_size])?;
+    )?;
     let arith_bytes = counter.counted_bytes();
     if arith_bytes
         > ws.queue2
