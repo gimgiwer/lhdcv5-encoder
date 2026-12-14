@@ -50,7 +50,7 @@ fn should_protect_attack(pcm: &[i32], sample_rate: i32, channel_bytes: i32) -> b
     // here, since a quiet tone can also rise rapidly near a zero crossing.
     if sample_rate == 48_000
         && pcm.len() == 240
-        && channel_bytes <= 156
+        && channel_bytes <= 250
         && pcm[..15].iter().all(|&x| x == 0)
         && pcm[15..30].iter().any(|&x| x != 0)
     {
@@ -401,10 +401,16 @@ fn measure_band_energies_and_sfm(
         };
         let sfm_hi = (sfm_lo + 4).max(hi).min(n_bins);
         let k_cnt = (sfm_hi - sfm_lo).max(1) as f64;
+        // A single zero bin can otherwise saturate the tonality estimate.
+        let floor = if ws.configured_khz == 48_000 && pixel_num == 240 {
+            1e-6 * p_norm / k_cnt
+        } else {
+            0.0
+        };
         let mut log_sum = 0.0f64;
         let mut lin_sum = 0.0f64;
         for &x in &raw_mdct[sfm_lo..sfm_hi] {
-            let p = ((x as f64) * (x as f64) / REF_FS_POWER) + 1e-24;
+            let p = (f64::from(x).powi(2) / REF_FS_POWER + 1e-24).max(floor);
             log_sum += p.ln();
             lin_sum += p;
         }
@@ -1286,9 +1292,31 @@ fn measure_lossy_channel_bits(
     Some(total_bits)
 }
 
-/// Evaluates `symbol_flag in {0, 1}` (or `1` only during coarse bisection),
-/// plus optional candidate `init_bn_wire` search on the winning flag.
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct EntropyProbe {
+    offset: i32,
+    bits: i32,
+    flag: u8,
+    bn: i32,
+}
+
+#[derive(Default)]
+struct OffsetSearch {
+    winner: Option<WinnerParams>,
+    // Only the last few full probes can overlap the refinement window.
+    probes: [Option<EntropyProbe>; 4],
+}
+
+impl OffsetSearch {
+    fn lookup(&self, offset: i32) -> Option<EntropyProbe> {
+        self.probes[offset as usize % self.probes.len()].filter(|p| p.offset == offset)
+    }
+
+    fn remember(&mut self, probe: EntropyProbe) {
+        self.probes[probe.offset as usize % self.probes.len()] = Some(probe);
+    }
+}
+
 fn find_best_entropy_params(
     ws: &mut PerceptualWorkspace,
     ebuffer: &EncoderWorkspace,
@@ -1297,7 +1325,6 @@ fn find_best_entropy_params(
     valid: usize,
     nz_count: usize,
     both_flags: bool,
-    optimize_init_bn: bool,
 ) -> Option<(i32, u8, i32)> {
     let start = cutoff - valid;
     let nat_wire = if ebuffer.fdata_quant_rem_data_size == 0 {
@@ -1308,8 +1335,6 @@ fn find_best_entropy_params(
 
     let mut best_bits = i32::MAX;
     let mut best_flag = 1u8;
-    let mut best_bn = nat_wire;
-
     let flags: &[u8] = if both_flags { &[1u8, 0u8] } else { &[1u8] };
     for &flag in flags {
         if let Some(bits) = measure_lossy_channel_bits(
@@ -1324,29 +1349,6 @@ fn find_best_entropy_params(
             if bits < best_bits {
                 best_bits = bits;
                 best_flag = flag;
-                best_bn = nat_wire;
-            }
-        }
-    }
-
-    if optimize_init_bn && ebuffer.fdata_quant_rem_data_size > 0 && best_bits < i32::MAX {
-        let neighbors = [nat_wire - 1, nat_wire + 1]
-            .into_iter()
-            .filter(|bn| (0..=15).contains(bn));
-        for bn in neighbors.chain((nat_wire > 1).then_some(0)) {
-            if let Some(bits) = measure_lossy_channel_bits(
-                ws,
-                ebuffer,
-                enc_arith_base,
-                cutoff,
-                valid,
-                nz_count,
-                (best_flag, bn),
-            ) {
-                if bits + 4 < best_bits {
-                    best_bits = bits;
-                    best_bn = bn;
-                }
             }
         }
     }
@@ -1354,11 +1356,52 @@ fn find_best_entropy_params(
     if best_bits == i32::MAX {
         None
     } else {
-        Some((best_bits, best_flag, best_bn))
+        Some((best_bits, best_flag, nat_wire))
     }
 }
 
-#[derive(Clone, Copy)]
+fn refine_entropy_params(
+    ws: &mut PerceptualWorkspace,
+    ebuffer: &EncoderWorkspace,
+    enc_arith_base: &mut arith::EncoderBase,
+    cutoff: usize,
+    valid: usize,
+    nz_count: usize,
+    cached: Option<EntropyProbe>,
+) -> Option<(i32, u8, i32)> {
+    let (mut best_bits, best_flag, nat_wire) = match cached {
+        Some(p) => (p.bits, p.flag, p.bn),
+        None => {
+            find_best_entropy_params(ws, ebuffer, enc_arith_base, cutoff, valid, nz_count, true)?
+        }
+    };
+    if ebuffer.fdata_quant_rem_data_size == 0 {
+        return Some((best_bits, best_flag, nat_wire));
+    }
+    let mut best_bn = nat_wire;
+    let neighbors = [nat_wire - 1, nat_wire + 1]
+        .into_iter()
+        .filter(|bn| (0..=15).contains(bn));
+    for bn in neighbors.chain((nat_wire > 1).then_some(0)) {
+        if let Some(bits) = measure_lossy_channel_bits(
+            ws,
+            ebuffer,
+            enc_arith_base,
+            cutoff,
+            valid,
+            nz_count,
+            (best_flag, bn),
+        ) {
+            if bits + 4 < best_bits {
+                best_bits = bits;
+                best_bn = bn;
+            }
+        }
+    }
+    Some((best_bits, best_flag, best_bn))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct WinnerParams {
     offset_size: i32,
     cutoff: usize,
@@ -1376,10 +1419,10 @@ fn bisect_offset_size(
     cutoff: usize,
     pixel_num: usize,
     enc_pixel_size_bits: i32,
-) -> Option<WinnerParams> {
+) -> OffsetSearch {
     let mut lo = lo_off.clamp(0, 511);
     let mut hi = 511i32;
-    let mut winner: Option<WinnerParams> = None;
+    let mut search = OffsetSearch::default();
 
     while lo <= hi {
         let mid = lo + ((hi - lo) >> 1);
@@ -1401,10 +1444,17 @@ fn bisect_offset_size(
             valid,
             nz_count,
             both_flags,
-            false,
         ) {
+            if both_flags {
+                search.remember(EntropyProbe {
+                    offset: mid,
+                    bits,
+                    flag,
+                    bn,
+                });
+            }
             if bits <= enc_pixel_size_bits {
-                winner = Some(WinnerParams {
+                search.winner = Some(WinnerParams {
                     offset_size: mid,
                     cutoff,
                     symbol_flag: flag,
@@ -1416,7 +1466,7 @@ fn bisect_offset_size(
         }
         lo = mid + 1;
     }
-    winner
+    search
 }
 
 // The decoder spends leftover bits on nonzero bins from DC upwards. A slightly
@@ -1463,8 +1513,14 @@ fn refine_winning_offset(
     jump_level_top: i32,
     pixel_num: usize,
     enc_pixel_size_bits: i32,
-    win: WinnerParams,
+    search: OffsetSearch,
 ) -> WinnerParams {
+    let win = search.winner.unwrap_or(WinnerParams {
+        offset_size: 511,
+        cutoff: 4,
+        symbol_flag: 1,
+        init_bn_wire: 0,
+    });
     let extra = refinement_steps(ebuffer);
     let last = (win.offset_size + extra).min(511);
     let mut best_probe = win;
@@ -1479,15 +1535,14 @@ fn refine_winning_offset(
             &mut ws.q_abs,
             &mut ws.log_q,
         );
-        if let Some((bits, flag, bn)) = find_best_entropy_params(
+        if let Some((bits, flag, bn)) = refine_entropy_params(
             ws,
             ebuffer,
             enc_arith_s,
             win.cutoff,
             valid,
             nz_count,
-            true,
-            true,
+            search.lookup(probe_off),
         ) {
             if bits > enc_pixel_size_bits {
                 continue;
@@ -1603,11 +1658,13 @@ where
 pub(crate) fn stereo_strength(left: &[i32], right: &[i32]) -> f32 {
     let (mut ll, mut rr, mut lr) = (0.0_f64, 0.0_f64, 0.0_f64);
     let mut previous: Option<(f64, f64)> = None;
-    let mut flux = 0.0;
+    let (mut dl, mut dr, mut cross) = (0.0, 0.0, 0.0);
     for (&l, &r) in left.iter().zip(right) {
         let (l, r) = (f64::from(l), f64::from(r));
         if let Some((a, b)) = previous {
-            flux += (l - a) * (l - a) + (r - b) * (r - b);
+            dl += (l - a) * (l - a);
+            dr += (r - b) * (r - b);
+            cross += (l - a) * (r - b);
         }
         previous = Some((l, r));
         ll += l * l;
@@ -1618,9 +1675,17 @@ pub(crate) fn stereo_strength(left: &[i32], right: &[i32]) -> f32 {
         return 1.0;
     }
     // Keep full masking for bright material with strong high-frequency energy.
-    let smooth = (1.0_f64 - 10.0 * flux / (ll + rr)).clamp(0.0, 1.0);
+    let smooth = (1.0_f64 - 10.0 * (dl + dr) / (ll + rr)).clamp(0.0, 1.0);
     let shared = 2.0 * lr.abs() / (ll + rr);
     let distinct = (1.0 - lr * lr / (ll * rr)).clamp(0.0, 1.0);
+    // Remove shared bass before checking whether the quiet side is noise-like.
+    let side_flux = dl * rr + dr * ll - 2.0 * lr * cross;
+    let side_energy = 2.0 * (ll * rr - lr * lr);
+    let distinct = if side_flux < 0.1 * side_energy {
+        distinct * (1.0 + smooth.powi(8))
+    } else {
+        distinct
+    };
     1.0 - 0.7 * (smooth * (shared * 2.0).min(1.0) * (distinct * 32.0).min(1.0)) as f32
 }
 
@@ -1677,18 +1742,8 @@ where
     };
     ebuffer.fdata_enc_buffer.jump_level_top = jump_level_top;
 
-    let mut winner = bisect_offset_size(
-        ws,
-        ebuffer,
-        enc_arith_s,
-        jump_level_top,
-        cutoff_eff,
-        pixel_num,
-        enc_pixel_size_bits,
-    );
-    while winner.is_none() && cutoff_eff > 4 {
-        cutoff_eff = ((cutoff_eff * 3) / 4).max(4) & !1;
-        winner = bisect_offset_size(
+    let search = loop {
+        let search = bisect_offset_size(
             ws,
             ebuffer,
             enc_arith_s,
@@ -1697,14 +1752,11 @@ where
             pixel_num,
             enc_pixel_size_bits,
         );
-    }
-
-    let base_win = winner.unwrap_or(WinnerParams {
-        offset_size: 511,
-        cutoff: 4,
-        symbol_flag: 1,
-        init_bn_wire: 0,
-    });
+        if search.winner.is_some() || cutoff_eff <= 4 {
+            break search;
+        }
+        cutoff_eff = ((cutoff_eff * 3) / 4).max(4) & !1;
+    };
     let win = refine_winning_offset(
         ws,
         ebuffer,
@@ -1712,7 +1764,7 @@ where
         jump_level_top.clamp(0, 511),
         pixel_num,
         enc_pixel_size_bits,
-        base_win,
+        search,
     );
     write_quant_state_and_pack(ws, ebuffer, enc_arith_s, data_l_out, channel, win, pack_fn)
 }
@@ -1721,6 +1773,31 @@ where
 mod tests {
     use super::*;
     use crate::lhdc_enc::lhdc_enc_workspace::EncoderWorkspace;
+
+    #[test]
+    fn symbol_limit_retries_with_a_smaller_cutoff() {
+        let mut enc = EncoderWorkspace::new(48000, 50, 240, 960, 48);
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        for (limit, expected) in [(120, 100), (160, 134)] {
+            assert_eq!(enc.reset(50, 48000, 24, 2, 312), 0);
+            enc.lossy_symbol_size_top = limit;
+            ws.raw_mdct[0][..240].fill(1 << 28);
+            let mut valid = None;
+            let result = encode_lossy_channel_perceptual(
+                &mut ws,
+                &mut enc,
+                &mut arith::EncoderBase::default(),
+                &mut [0; 256],
+                0,
+                |e, _, _, _| {
+                    valid = Some(e.fdata_enc_buffer.level.valid);
+                    0
+                },
+            );
+            assert_eq!(result, 0);
+            assert_eq!(valid, Some(expected));
+        }
+    }
 
     #[test]
     fn exhausted_symbol_buffer_never_packs_stale_data() {
@@ -1738,6 +1815,72 @@ mod tests {
             |_, _, _, _| panic!("packing after symbol generation failed"),
         );
         assert_eq!(result, -1);
+    }
+
+    #[test]
+    fn refinement_checks_alternate_initial_values_after_a_cache_hit() {
+        let mut enc = EncoderWorkspace::new(48000, 50, 240, 960, 48);
+        assert_eq!(enc.reset(50, 48000, 24, 2, 250), 0);
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        let mut arith = arith::EncoderBase::default();
+        // A four-bit saving is a tie under the existing refinement policy.
+        for (first, step, saved, delta) in [(7, 5, 6, 1), (64, 15, 6, -1), (256, 15, 0, 0)] {
+            for i in 0..240 {
+                let q = if i == 0 {
+                    first
+                } else {
+                    (i * step % 117 + 1) as u32
+                };
+                ws.q_abs[i] = q;
+                ws.log_q[i] = i32::from(log_2(q)) << 7;
+            }
+            let (bits, flag, bn) =
+                find_best_entropy_params(&mut ws, &enc, &mut arith, 240, 240, 240, true).unwrap();
+            let probe = EntropyProbe {
+                offset: 0,
+                bits,
+                flag,
+                bn,
+            };
+            let refined =
+                refine_entropy_params(&mut ws, &enc, &mut arith, 240, 240, 240, Some(probe))
+                    .unwrap();
+            assert_eq!(refined, (bits - saved, flag, bn + delta));
+        }
+    }
+
+    #[test]
+    fn refinement_reuses_only_exact_offset_matches() {
+        let mut enc = EncoderWorkspace::new(48000, 50, 240, 960, 48);
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        let mut arith = arith::EncoderBase::default();
+        for (i, bin) in ws.shifted_mdct[..240].iter_mut().enumerate() {
+            *bin = ((i * 12973 % 65537) as i32 - 32768) * 1024;
+        }
+        for bytes in [80, 125, 160, 221, 250, 312] {
+            assert_eq!(enc.reset(50, 48000, 24, 2, bytes), 0);
+            let budget = enc.enc_pixel_size_bits;
+            let search = bisect_offset_size(&mut ws, &mut enc, &mut arith, 0, 240, 240, budget);
+            let winner = search.winner.unwrap();
+            let probe = search.probes.iter().flatten().next().unwrap();
+            assert!(probe.bits >= enc.header_data_size + 24);
+            assert!(search.lookup(probe.offset).is_some());
+            assert!(search.lookup(probe.offset + 4).is_none());
+            let empty = OffsetSearch {
+                winner: Some(winner),
+                ..Default::default()
+            };
+            let cached =
+                refine_winning_offset(&mut ws, &mut enc, &mut arith, 0, 240, budget, search);
+            let fresh = refine_winning_offset(&mut ws, &mut enc, &mut arith, 0, 240, budget, empty);
+            assert_eq!(cached, fresh, "{bytes} bytes");
+            if bytes == 221 {
+                assert_eq!(fresh.init_bn_wire, 5);
+            }
+            if bytes == 312 {
+                assert_eq!((fresh.offset_size, fresh.init_bn_wire), (351, 7));
+            }
+        }
     }
 
     #[test]
@@ -1763,6 +1906,49 @@ mod tests {
         assert_eq!(strength, stereo_strength(&right, &left));
         right.iter_mut().step_by(2).for_each(|x| *x = 0);
         assert_eq!(stereo_strength(&left, &right), 1.0);
+    }
+
+    #[test]
+    fn stereo_boost_tracks_side_frequency_over_shared_bass() {
+        for (frequency, expected) in [(700.0, 0.735), (8000.0, 0.862)] {
+            let mut left = [0; 240];
+            let mut right = [0; 240];
+            for (i, (l, r)) in left.iter_mut().zip(&mut right).enumerate() {
+                let t = std::f64::consts::TAU * i as f64 / 48000.0;
+                let bass = 30000.0 * (t * 300.0).sin();
+                let detail = 1200.0 * (t * frequency).sin();
+                *l = (bass + detail).round() as i32;
+                *r = (bass - detail).round() as i32;
+            }
+            let strength = stereo_strength(&left, &right);
+            assert!(
+                (strength - expected).abs() < 0.001,
+                "{frequency} Hz: {strength}"
+            );
+            assert_eq!(strength, stereo_strength(&left, &right.map(|x| -x)));
+            assert_eq!(strength, stereo_strength(&right, &left));
+        }
+    }
+
+    #[test]
+    fn stereo_boost_requires_a_smooth_side_signal() {
+        let left = [1000; 240];
+        let mut right = [920; 240];
+        right[120..].fill(1080);
+        let smooth = stereo_strength(&left, &right);
+        // Twelve transitions put this balanced square wave exactly at the side flux limit.
+        for (i, sample) in right.iter_mut().enumerate() {
+            *sample = if (i + 10) % 40 < 20 { 920 } else { 1080 };
+        }
+        assert!(stereo_strength(&left, &right) > 0.85);
+        for pair in right.chunks_exact_mut(2) {
+            pair.copy_from_slice(&[920, 1080]);
+        }
+        let noisy = stereo_strength(&left, &right);
+        assert!(smooth < 0.75 && noisy > 0.85, "{smooth} {noisy}");
+        assert_eq!(noisy, stereo_strength(&right, &left));
+        right.iter_mut().for_each(|x| *x = -*x);
+        assert_eq!(noisy, stereo_strength(&left, &right));
     }
 
     #[test]
@@ -1822,10 +2008,10 @@ mod tests {
         let mut early = [0; 240];
         assert!(!should_protect_attack(&early, 48_000, 100));
         early[15] = 32000;
-        for bytes in [80, 100, 156] {
+        for bytes in [80, 100, 156, 157, 250] {
             assert!(should_protect_attack(&early, 48_000, bytes));
         }
-        for bytes in [79, 157] {
+        for bytes in [79, 251] {
             assert!(!should_protect_attack(&early, 48_000, bytes));
         }
         assert!(!should_protect_attack(&early, 44_100, 100));
@@ -2096,6 +2282,37 @@ mod tests {
                 cal_avg_eng(&ebuf.segment_setting, &sweep, &ebuf.logarithm_by_2_tbl),
                 stock_freq_shift_avg_eng(&ebuf.segment_setting, &sweep, &ebuf.logarithm_by_2_tbl)
             );
+        }
+    }
+
+    #[test]
+    fn isolated_spectral_null_does_not_turn_noise_into_a_tone() {
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        let mut seg = SegmentSettings {
+            segment_num: 1,
+            ..Default::default()
+        };
+        seg.segment_offset[1] = 4;
+        ws.configure(48_000, 240, &seg);
+        let offset =
+            |bins: [i32; 4]| measure_band_energies_and_sfm(&ws, &seg, &bins, 240).offset_db[0];
+        let level = 1 << 24;
+        let flat = offset([level; 4]);
+        let notch = offset([level, 0, -level, level]);
+        let tone = offset([level, 0, 0, 0]);
+        assert!(flat < notch && notch < tone);
+        // Three equal powers and one floored bin give about 14 dB of flatness loss.
+        let fraction = (notch - flat) / (tone - flat);
+        assert!((0.46..0.48).contains(&fraction), "{fraction}");
+        assert!((notch - offset([1024, 0, -1024, 1024])).abs() < 0.01);
+        assert_eq!(offset([0; 4]), flat);
+        for (rate, samples) in [(44_100, 240), (48_000, 480)] {
+            ws.configure(rate, samples, &seg);
+            let offset = |bins: [i32; 4]| {
+                measure_band_energies_and_sfm(&ws, &seg, &bins, samples as usize).offset_db[0]
+            };
+            assert_eq!(offset([level, 0, -level, level]), offset([level, 0, 0, 0]));
+            assert_eq!(offset([0; 4]), flat);
         }
     }
 

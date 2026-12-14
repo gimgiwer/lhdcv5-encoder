@@ -84,9 +84,15 @@ Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `
 - **Compressed `LLESS` + `LLESS_RAW` + TDAC recovery**: Implements Savitech's compressed LPC/Rice/range-coder lossless frames, uncompressed `LLESS_RAW` fallback, 13-bit v2 headers up to `6.4 Mbps`, `AbrVbrState` hybrid switching, and `lpc_mode = 1` TDAC crossfades across `lossy -> lossless` transitions.
 - **Panic-free C ABI**: Validates aligned pointers and buffer bounds (`LHDC_FRET_BUF_NOT_ENOUGH = -11` without mutating queued frames) while keeping drop-in PipeWire compatibility (`HAVE_LHDCV5_LOSSLESS` / `HAVE_LHDCV5_BITRATE_BPS`).
 
+## Stereo and spectral masking
+
+At 48 kHz with 5 ms frames, the encoder limits the effect of spectral nulls on tonality. The logarithmic flatness calculation uses a power floor of one millionth of the band power divided by the number of bins in the analysis window. The encoder still measures signal energy from the original coefficients.
+
+At 80–157 bytes per channel, the encoder checks how quickly the stereo difference changes after accounting for shared energy. It reduces masking more for a quiet, smooth stereo component over shared bass. A rapidly changing difference, such as a noisy cymbal over a bass drum, keeps the usual stereo weighting.
+
 ## Attack protection
 
-The lossy encoder checks eight intervals per channel within each 5 ms frame. A sharp increase in both signal power and first-difference energy after a quiet lead-in reduces the target spectral shifts to one quarter before ADM selection. At 48 kHz and 101–156 bytes per channel, the encoder scales the shifts by 3/16 for 16-bit input and 1/8 for 24-bit input. The detector uses no lookahead and changes no decoder syntax. Below 80 bytes per channel the encoder keeps its usual masking curve because reducing the shifts increased pre-echo in the 160 kbps test.
+The lossy encoder checks eight intervals per channel within each 5 ms frame. A sharp increase in both signal power and first-difference energy after a quiet lead-in reduces the target spectral shifts to one quarter before ADM selection. At 48 kHz and 101–156 bytes per channel, the encoder scales the shifts by 3/16 for 16-bit input and 1/8 for 24-bit input. At 48 kHz and 80–250 bytes per channel, the detector also catches an onset in samples 16–30 when the first 15 samples are exactly zero. The detector uses no lookahead and changes no decoder syntax. Below 80 bytes per channel the encoder keeps its usual masking curve because reducing the shifts increased pre-echo in the 160 kbps test.
 
 The design draws on [CELT transient analysis](https://github.com/xiph/opus/blob/main/celt/celt_encoder.c) and the [review of psychoacoustic models for perceptual coding](https://doi.org/10.3390/app9142854). The thresholds and shaping rule are specific to this encoder.
 
@@ -94,7 +100,7 @@ Run `cargo test --release --test lossy_quality attack_noise_before_onset -- --no
 
 ## Quantizer refinement
 
-For 5 ms frames at 48 kHz, the encoder estimates reconstruction error after the decoder spends the remaining bits on nonzero coefficients. It checks up to two coarser quantizer settings at 80–100 bytes per channel and one at 101–312 bytes. Each candidate must fit the current frame budget.
+For 5 ms frames at 48 kHz, the encoder estimates reconstruction error after the decoder spends the remaining bits on nonzero coefficients. It checks up to two coarser quantizer settings at 80–100 bytes per channel and one at 101–312 bytes. Each candidate must fit the current frame budget. The encoder reuses bit counts from the binary search only for the same channel, cutoff and quantizer offset after testing both symbol flags. It still checks alternate initial values when the frame format allows them.
 
 ## Verification
 

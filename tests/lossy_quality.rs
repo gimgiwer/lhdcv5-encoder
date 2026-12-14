@@ -1768,14 +1768,14 @@ fn attack_noise_before_onset() {
     }
 }
 
-fn shared_bass_fixture() -> (Vec<i32>, StreamParams, usize, usize) {
+fn shared_bass_fixture(side_gain: f64) -> (Vec<i32>, StreamParams, usize, usize) {
     let frames = 80;
     let n = 240;
     let mut pcm = Vec::new();
     for i in 0..frames * n {
         let phase = std::f64::consts::TAU * i as f64 / 48000.0;
         let mid = 3e6 * (phase * 113.0).sin() + 1e6 * (phase * 317.0).sin();
-        let side = 4e5 * (phase * 733.0).sin() + 2e5 * (phase * 2347.0).sin();
+        let side = side_gain * (4e5 * (phase * 733.0).sin() + 2e5 * (phase * 2347.0).sin());
         pcm.extend([(mid + side) as i32, (mid - side) as i32]);
     }
     let params = StreamParams {
@@ -1790,7 +1790,7 @@ fn shared_bass_fixture() -> (Vec<i32>, StreamParams, usize, usize) {
 
 #[test]
 fn stereo_side_survives_frame_by_frame_rate_changes() {
-    let (pcm, params, frames, n) = shared_bass_fixture();
+    let (pcm, params, frames, n) = shared_bass_fixture(1.0);
     let rates = [256_000, 259_200, 400_000, 656_000, 899_200, 320_000];
     let mut ctx = EncContext::new(2, 48000, 50, 0).unwrap();
     lhdc_enc_init(2, 24, 48000, 50, rates[0], &mut ctx).unwrap();
@@ -1831,13 +1831,17 @@ fn stereo_side_survives_frame_by_frame_rate_changes() {
 
 #[test]
 fn stereo_side_survives_shared_bass() {
-    let (pcm, params, frames, n) = shared_bass_fixture();
-    for (bitrate, floor) in [
-        (256_000, 63.0),
-        (320_000, 67.0),
-        (400_000, 70.0),
-        (500_000, 77.0),
-    ] {
+    check_side_snr(1.0, [63.0, 67.0, 70.0, 77.0]);
+}
+
+#[test]
+fn quiet_stereo_side_survives_shared_bass() {
+    check_side_snr(0.25, [56.0, 59.0, 65.0, 67.0]);
+}
+
+fn check_side_snr(side_gain: f64, floors: [f64; 4]) {
+    let (pcm, params, frames, n) = shared_bass_fixture(side_gain);
+    for (bitrate, floor) in [256_000, 320_000, 400_000, 500_000].into_iter().zip(floors) {
         let encoded = encode_lossy_rust(48000, 24, bitrate, &pcm, frames, n);
         let refs: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
         let [left, right] = LossyStreamDecoder::new(params, RefineMode::Standard)
@@ -1911,7 +1915,7 @@ fn weak_treble_survives_a_dense_low_band() {
 fn rejected_rate_preserves_the_next_packet() {
     let mut ctx = EncContext::new(2, 48000, 50, 0).unwrap();
     lhdc_enc_init(2, 24, 48000, 50, 400_000, &mut ctx).unwrap();
-    let (pcm, _, frames, n) = shared_bass_fixture();
+    let (pcm, _, frames, n) = shared_bass_fixture(1.0);
     let control = encode_lossy_rust(48000, 24, 400_000, &pcm, frames, n);
     let mut packet = [0; 4096];
     for (frame, expected) in control.iter().take(3).enumerate() {
@@ -2068,7 +2072,12 @@ fn pre_echo_at_every_onset_position_24bit() {
         raw_mode: false,
         lossless_enable: false,
     };
-    for (rate, limit) in [(400_000, 1.74e13), (500_000, 3.99e12)] {
+    for (rate, limit) in [
+        (400_000, 1.74e13),
+        (500_000, 3.99e12),
+        (503_000, 3.95e12),
+        (800_000, 3.99e10),
+    ] {
         let packets = encode_lossy_rust(48000, 24, rate, &pcm, frames, n);
         let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
         let channels = LossyStreamDecoder::new(params, RefineMode::Standard)
