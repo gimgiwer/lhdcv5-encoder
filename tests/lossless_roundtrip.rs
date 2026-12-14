@@ -1553,3 +1553,67 @@ fn auto_rejects_uninitialized_frame_size() {
     params.quality_status = LHDC_QUALITY_AUTO;
     assert!(params.set_current_mtu(665).is_err());
 }
+
+#[test]
+fn isolated_queue_spikes_do_not_collapse_lossy_auto() {
+    for capacity in [None, Some(403_200)] {
+        for position in 0..4 {
+            let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+            for tick in 0..position + 5 {
+                let queue = if tick == position { u32::MAX } else { 0 };
+                if let Some(bps) = capacity {
+                    ctx.adjust_bitrate_with_capacity(queue, bps).unwrap();
+                } else {
+                    ctx.adjust_bitrate(queue).unwrap();
+                }
+            }
+            assert_eq!(ctx.last_bitrate(), 400);
+        }
+    }
+}
+
+#[test]
+fn sustained_congestion_reacts_independently_of_idle_window_phase() {
+    for idle in 0..4 {
+        for (queue, expected) in [(1, 320), (2, 320), (3, 160), (u32::MAX, 160)] {
+            let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+            for _ in 0..idle {
+                ctx.adjust_bitrate(0).unwrap();
+            }
+            for _ in 0..5 {
+                ctx.adjust_bitrate(queue).unwrap();
+            }
+            assert_eq!(ctx.last_bitrate(), expected);
+        }
+    }
+}
+
+#[test]
+fn a_capacity_spike_cannot_borrow_the_small_increase_timer() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+    for _ in 0..900 {
+        ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+    }
+    assert_eq!(ctx.last_bitrate(), 774);
+    for _ in 0..200 {
+        ctx.adjust_bitrate_with_capacity(0, 800_000).unwrap();
+    }
+    ctx.adjust_bitrate_with_capacity(0, 1_000_000).unwrap();
+    assert_eq!(ctx.last_bitrate(), 774);
+    ctx.adjust_bitrate_with_capacity(0, 640_000).unwrap();
+    assert_eq!(packet(&mut ctx, 665).unwrap().len(), 400);
+}
+
+#[test]
+fn capacity_fast_recovery_ends_at_low() {
+    for (budget, ticks) in [(323_200, 100), (403_200, 300)] {
+        let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, false);
+        ctx.adjust_bitrate_with_capacity(0, budget).unwrap();
+        for _ in 0..ticks {
+            ctx.adjust_bitrate_with_capacity(0, 502_400).unwrap();
+            assert!(ctx.last_bitrate() < 500);
+        }
+        ctx.adjust_bitrate_with_capacity(0, 502_400).unwrap();
+        assert_eq!(ctx.last_bitrate(), 500);
+    }
+}

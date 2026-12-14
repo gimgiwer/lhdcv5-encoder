@@ -99,6 +99,7 @@ pub struct AbrVbrState {
     pub abr_default_bitrate_inx: u32,
     pub abr_max_bitrate_inx: u32,
     pub up_bitrate_cnt: u32,
+    previous_capacity_limit: Option<u32>,
     pub up_bitrate_sum: u32,
     pub dn_bitrate_cnt: u32,
     pub dn_bitrate_sum: u32,
@@ -131,6 +132,7 @@ impl AbrVbrState {
             abr_default_bitrate_inx: LHDC_ENC_IN_QUALITY_LOW,
             abr_max_bitrate_inx: LHDC_ENC_IN_QUALITY_MAX_BITRATE,
             up_bitrate_cnt: 0,
+            previous_capacity_limit: None,
             up_bitrate_sum: 0,
             dn_bitrate_cnt: 0,
             dn_bitrate_sum: 0,
@@ -171,6 +173,7 @@ impl AbrVbrState {
 
     pub fn reset_abr_counters(&mut self) {
         self.up_bitrate_cnt = 0;
+        self.previous_capacity_limit = None;
         self.up_bitrate_sum = 0;
         self.dn_bitrate_cnt = 0;
         self.dn_bitrate_sum = 0;
@@ -1058,12 +1061,13 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
     let mut target = current.min(limit);
     let abr = &mut lhdc.abr;
     if abr.dn_bitrate_cnt >= ABR_DOWN_RATE_TIME_CNT {
-        let average = abr.dn_bitrate_sum / abr.dn_bitrate_cnt;
+        let backlog = abr.dn_bitrate_sum;
+        let samples = abr.dn_bitrate_cnt;
         abr.dn_bitrate_cnt = 0;
         abr.dn_bitrate_sum = 0;
-        if average > 0 {
+        if backlog >= samples {
             let floor = lhdc.bitrate_table[abr.abr_table[0] as usize] * 1000;
-            let reduced = if average > ABR_DOWN_QUEUE_LENGTH_THRESHOLD {
+            let reduced = if backlog > ABR_DOWN_QUEUE_LENGTH_THRESHOLD * samples {
                 floor
             } else {
                 (current * 4 / 5).max(floor)
@@ -1073,18 +1077,32 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
         }
     }
     if queue_len == 0 && current < limit {
+        let step = 16 * lhdc.sample_rate / lhdc.samples_per_frame;
         let (wait, next) = if budget.is_some() {
-            let fast = current < low || (current > mid && limit - current >= current / 12);
+            // Allow one payload step of jitter, but never jump to an isolated high estimate.
+            let previous = abr.previous_capacity_limit.unwrap_or(current);
+            let confirmed = if limit / step > previous / step + 1 {
+                previous.max(current)
+            } else {
+                limit
+            };
+            let fast = current < low || (current > mid && confirmed - current >= current / 12);
             let wait = if fast {
                 ABR_RECOVERY_TICKS
             } else {
                 ABR_UP_RATE_TIME_CNT
             };
-            (wait, if current < mid { mid.min(limit) } else { limit })
+            (
+                wait,
+                if current < mid {
+                    mid.min(confirmed)
+                } else {
+                    confirmed
+                },
+            )
         } else {
             // Probe one byte per channel. Retain the nominal target when
             // the next frame reaches the negotiated ceiling.
-            let step = 16 * lhdc.sample_rate / lhdc.samples_per_frame;
             let pairs = current / step + 1;
             let next = if pairs >= limit / step {
                 limit
@@ -1110,8 +1128,14 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
     } else {
         0
     };
-    abr.dn_bitrate_sum = abr.dn_bitrate_sum.saturating_add(queue_len);
-    abr.dn_bitrate_cnt += 1;
+    abr.previous_capacity_limit = budget.map(|_| limit);
+    // Anchor the window to the first backlog. A lone spike must contribute
+    // less than one packet to the four-sample mean, regardless of its size.
+    if queue_len != 0 || abr.dn_bitrate_cnt != 0 {
+        let sample = queue_len.min(ABR_DOWN_QUEUE_LENGTH_THRESHOLD + 1);
+        abr.dn_bitrate_sum = abr.dn_bitrate_sum.saturating_add(sample);
+        abr.dn_bitrate_cnt += 1;
+    }
     if target != current {
         lhdcv5_encoder_set_bitrate_bps(lhdc, target)?;
     }

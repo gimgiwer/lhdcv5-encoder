@@ -106,7 +106,9 @@ Disassembly of `lhdcv5_encoder_init` (`0x134e0..0x13760` in `liblhdcv5.so`) give
 
 The Rust packetizer divides the encoder MTU by the largest possible frame, including its two-byte header and any enabled RAW fallback that fits. The packet interval limits the number of frames. The formulas in section 1.5 and the transitions below describe the vendor implementation.
 
-In lossy AUTO mode, the encoder checks the integer mean of four queue readings on the next call. A mean of one or two steps down one tier. A larger mean selects the lowest allowed recovery tier. The encoder waits for 100 consecutive empty readings below 400 kbps and 300 at or above 400 kbps before trying a higher tier. A nonempty reading cancels the clean streak. At 48 kHz, the top lossy AUTO tier is 500 kbps.
+In lossy AUTO mode a nonempty queue starts a four-reading window. Each reading contributes at most three packets. On the next call a sum below four leaves the target unchanged, four through eight reduces it by 20%, and nine or more selects the recovery floor. The negotiated minimum still applies. A single spike cancels upward probing without forcing a downshift.
+
+Queue-only recovery probes one extra byte per channel after four empty readings below LOW or ten at higher rates. With a transport budget the encoder lowers the target immediately when a frame would exceed the budget. It waits for 100 clear readings below LOW or when there is at least 1/12 additional headroom above MID, and 300 otherwise. An increase of more than one payload step over the preceding capacity estimate is capped at that earlier estimate. The current estimate can still lower the target. An upward move from below MID stops at MID first. The packetizer applies changes at packet boundaries.
 
 Lossless promotion requires explicit opt-in, a supported format, and room for a complete HIGH frame under both the quality limit and MTU. Only enable it for a receiver known to decode lossless frames. The queue length does not measure available link throughput. If a transport already controls the bitrate, use its controller with the bitrate setters and leave the library's AUTO loop idle.
 
