@@ -6,7 +6,7 @@ use crate::bits::output::BitOutputter;
 use crate::lhdc_enc::lhdc_enc_header::SegmentSettings;
 use crate::lhdc_enc::lhdc_enc_workspace::{ChannelState, EncoderWorkspace};
 use crate::lhdc_enc::lossless::MAX_CH_BYTES;
-use crate::math::{div, div_round, log_2};
+use crate::math::{bit_width, div, div_round};
 
 const MAX_FRAME_SAMPLES: usize = 960;
 const MAX_SYM_BUF: usize = 4800;
@@ -223,7 +223,7 @@ fn log2_table_lookup(mut val: u32, logarithm_by_2_tbl: &[u32; 64]) -> i32 {
     if val < 64 {
         logarithm_by_2_tbl[val as usize] as i32
     } else {
-        let l2 = i32::from(log_2(val));
+        let l2 = i32::from(bit_width(val));
         val >>= l2 - 6;
         logarithm_by_2_tbl[val as usize].wrapping_add(((l2 - 1) << 8) as u32) as i32
     }
@@ -1075,7 +1075,7 @@ fn apply_shift_and_jump_level_top(
     if peak == 0 {
         return Some(0);
     }
-    // Keep max quantized magnitude <= 0x00ff_ffff (24 bits) so log_2(q) <= 24
+    // Keep max quantized magnitude <= 0x00ff_ffff (24 bits) so bit_width(q) <= 24
     // and causal decoder `reserved_bits` never exceeds 24.
     const MAX_Q_24B: i64 = 0x00ff_ffff;
     for idx in 0..=511i32 {
@@ -1132,7 +1132,7 @@ fn quantize_shifted_bins(
             }
         }
         q_abs[i] = q;
-        log_q[i] = (i32::from(log_2(q))) << 7;
+        log_q[i] = (i32::from(bit_width(q))) << 7;
     }
 
     let valid = if first_nz >= cutoff {
@@ -1794,7 +1794,7 @@ mod tests {
         let mut ws = PerceptualWorkspace::new(240, 4800);
         ws.q_abs[2..11].copy_from_slice(&[0, 3, 7, 255, 1, 0, 17, 222, 127]);
         for i in 2..11 {
-            ws.log_q[i] = i32::from(log_2(ws.q_abs[i])) << 7;
+            ws.log_q[i] = i32::from(bit_width(ws.q_abs[i])) << 7;
         }
         for (flag, bits, symbols) in [
             (
@@ -1907,7 +1907,7 @@ mod tests {
                     (i * step % 117 + 1) as u32
                 };
                 ws.q_abs[i] = q;
-                ws.log_q[i] = i32::from(log_2(q)) << 7;
+                ws.log_q[i] = i32::from(bit_width(q)) << 7;
             }
             let (bits, flag, bn) =
                 find_best_entropy_params(&mut ws, &enc, &mut arith, 240, 240, 240, true).unwrap();

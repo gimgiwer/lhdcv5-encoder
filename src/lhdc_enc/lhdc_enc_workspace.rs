@@ -17,7 +17,7 @@ use crate::common::lhdc_level::LevelTable;
 use crate::enc::process::lhdc_enc_lossy_frame_length_program;
 use crate::lhdc_enc::lhdc_enc_freq_process::*;
 use crate::lhdc_enc::lhdc_enc_header::SegmentSettings;
-use crate::math::log_2;
+use crate::math::bit_width;
 
 pub struct QuantizationBuffers {
     pub fdata_q_quant: Box<[i32]>,
@@ -220,7 +220,7 @@ impl EncoderWorkspace {
 
         self.pixel_ov_num = khz_calc * fdata_for_ov / 10_000;
         self.pixel_num = khz_calc * ms / 10_000;
-        self.valid_num = (log_2(self.pixel_num as u32) - 1) as _;
+        self.valid_num = (bit_width(self.pixel_num as u32) - 1) as _;
         let result = self.lossy_frame_length_program(enc_pixel_size_byte);
         if result != 0 {
             return result;

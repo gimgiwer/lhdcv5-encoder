@@ -53,31 +53,22 @@ pub fn div_round(x: i32, y: i32) -> i32 {
     (x + (y / 2)).div_euclid(y)
 }
 
-/// Computes log-base-2 of the input, rounded.
-///
-/// Once we have non-bit-identical tests, we could consider replacing this with `.ilog2()`.
-pub fn log_2(val: u32) -> u8 {
-    let val = val as usize;
-    if val == 0 {
-        0
-    } else if val <= 0xff {
-        LOG2_256_TABLE[val] + 1
-    } else if val <= 0xffff {
-        LOG2_256_TABLE[val >> 8] + 9
-    } else if val <= 0xffffff {
-        LOG2_256_TABLE[val >> 16] + 17
-    } else {
-        LOG2_256_TABLE[val >> 24] + 25
-    }
+/// Number of significant bits, including the leading one. Zero needs none.
+pub fn bit_width(value: u32) -> u8 {
+    (u32::BITS - value.leading_zeros()) as u8
 }
 
-static LOG2_256_TABLE: [u8; 256] = [
-    0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
-    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
-    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
-    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-];
+#[cfg(test)]
+mod tests {
+    use super::bit_width;
+
+    #[test]
+    fn width_changes_at_powers_of_two() {
+        for shift in 0..32_u8 {
+            let value = 1_u32 << shift;
+            assert_eq!(bit_width(value - 1), shift);
+            assert_eq!(bit_width(value), shift + 1);
+        }
+        assert_eq!(bit_width(u32::MAX), 32);
+    }
+}
