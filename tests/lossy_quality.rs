@@ -964,6 +964,22 @@ fn capture_baseline_lossy_quality_table() {
                     );
                 }
 
+                if sr == 48000 && kbps >= 600 && sig_name == "broadband_music_synth" {
+                    let floor = match (bits, kbps) {
+                        (16, 600) => 46.7,
+                        (16, 800) => 58.8,
+                        (16, 1000) => 69.7,
+                        (24, 600) => 47.2,
+                        (24, 800) => 59.2,
+                        (24, 1000) => 70.2,
+                        _ => panic!("missing broadband floor for {bits}b/{kbps}k"),
+                    };
+                    assert!(
+                        m.bark_seg_snr_db >= floor,
+                        "{bits}b/{kbps}k broadband Bark SNR {:.2} below {floor}",
+                        m.bark_seg_snr_db
+                    );
+                }
                 if sr == 48000 && bits == 24 && sig_name == "transient_drums" {
                     match kbps {
                         400 => assert!(m.nmr_db < -3.1 && m.bark_seg_snr_db > 20.5),
@@ -1733,6 +1749,9 @@ fn attack_noise_before_onset() {
             }
         }
         println!("attack {kbps} pre={pre:.1} total={err:.1}");
+        if kbps == 500 {
+            assert!(pre < 6.56e7 && err < 1.56e8, "pre={pre} total={err}");
+        }
         let (pre_limit, total_limit) = if kbps == 160 {
             (1.01, 1.01)
         } else {

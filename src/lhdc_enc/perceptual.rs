@@ -31,8 +31,11 @@ pub static JUMP_TABLE: [i32; 64] = [
 pub(crate) fn shaping_strength(pcm: &[i32], enc: &EncoderWorkspace, stereo: f32) -> f32 {
     if !should_protect_attack(pcm, enc.khz, enc.enc_pixel_size_byte) {
         stereo
-    } else if enc.resolution == 24 && use_mid_rate_refinement(enc) {
-        0.125
+    } else if use_mid_rate_refinement(enc) {
+        match enc.resolution {
+            24 => 0.125,
+            _ => 0.1875,
+        }
     } else {
         0.25
     }
@@ -1438,6 +1441,21 @@ fn refined_error(ws: &PerceptualWorkspace, cutoff: usize, level: f32, mut spare:
     error / (level * level)
 }
 
+fn refinement_steps(enc: &EncoderWorkspace) -> i32 {
+    if use_low_rate_shaping(enc) {
+        2
+    } else if use_mid_rate_refinement(enc)
+        || matches!(
+            (enc.khz, enc.pixel_num, enc.enc_pixel_size_byte),
+            (48_000, 240, 157..=312)
+        )
+    {
+        1
+    } else {
+        0
+    }
+}
+
 fn refine_winning_offset(
     ws: &mut PerceptualWorkspace,
     ebuffer: &mut EncoderWorkspace,
@@ -1447,14 +1465,7 @@ fn refine_winning_offset(
     enc_pixel_size_bits: i32,
     win: WinnerParams,
 ) -> WinnerParams {
-    let low_rate = use_low_rate_shaping(ebuffer);
-    let extra = if low_rate {
-        2
-    } else if use_mid_rate_refinement(ebuffer) {
-        1
-    } else {
-        0
-    };
+    let extra = refinement_steps(ebuffer);
     let last = (win.offset_size + extra).min(511);
     let mut best_probe = win;
     let mut best_score = f64::INFINITY;
@@ -1755,6 +1766,30 @@ mod tests {
     }
 
     #[test]
+    fn refinement_steps_follow_frame_geometry() {
+        let mut enc = EncoderWorkspace::new(96000, 50, 480, 1920, 96);
+        for (rate, interval, bytes, expected) in [
+            (48000, 50, 79, 0),
+            (48000, 50, 80, 2),
+            (48000, 50, 100, 2),
+            (48000, 50, 101, 1),
+            (48000, 50, 156, 1),
+            (48000, 50, 157, 1),
+            (48000, 50, 312, 1),
+            (48000, 50, 313, 0),
+            (48000, 100, 157, 0),
+            (96000, 50, 157, 0),
+        ] {
+            assert_eq!(
+                enc.reset(interval, rate, 24, 2, bytes),
+                0,
+                "{rate} {interval} {bytes}"
+            );
+            assert_eq!(refinement_steps(&enc), expected);
+        }
+    }
+
+    #[test]
     fn attack_strength_tracks_resolution_and_payload() {
         let mut enc = EncoderWorkspace::new(96000, 50, 480, 1920, 96);
         for (rate, bits, bytes, expected) in [
@@ -1763,7 +1798,9 @@ mod tests {
             (48000, 24, 101, 0.125),
             (48000, 24, 156, 0.125),
             (48000, 24, 157, 0.25),
-            (48000, 16, 125, 0.25),
+            (48000, 16, 100, 0.25),
+            (48000, 16, 125, 0.1875),
+            (48000, 16, 157, 0.25),
             (96000, 24, 125, 0.25),
         ] {
             assert_eq!(enc.reset(50, rate, bits, 2, bytes), 0);
