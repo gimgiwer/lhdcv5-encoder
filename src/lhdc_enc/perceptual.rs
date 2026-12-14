@@ -51,10 +51,24 @@ fn should_protect_attack(pcm: &[i32], sample_rate: i32, channel_bytes: i32) -> b
     if sample_rate == 48_000
         && pcm.len() == 240
         && channel_bytes <= 250
-        && pcm[..15].iter().all(|&x| x == 0)
-        && pcm[15..30].iter().any(|&x| x != 0)
+        && pcm[..4].iter().all(|&x| x == 0)
     {
-        return true;
+        let block = &pcm[4..30];
+        if let Some(first) = block.iter().position(|&x| x != 0) {
+            if first + 4 >= 15 {
+                return true;
+            }
+            // With less silence, reject a dither-sized precursor to a larger peak.
+            let initial = block[first].unsigned_abs();
+            let peak = block[first..]
+                .iter()
+                .map(|x| x.unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            if initial >= 16 && initial >= peak.div_ceil(64) {
+                return true;
+            }
+        }
     }
     has_isolated_attack(pcm)
 }
@@ -2088,6 +2102,24 @@ mod tests {
         early[15] = 0;
         early[29] = -32000;
         assert!(should_protect_attack(&early, 48_000, 100));
+    }
+
+    #[test]
+    fn short_silence_prefix_requires_a_clear_onset() {
+        for onset in 4..15 {
+            let mut pcm = [0; 240];
+            pcm[onset] = -8000;
+            pcm[onset + 1] = 32000;
+            for bytes in [80, 125, 250] {
+                assert!(should_protect_attack(&pcm, 48_000, bytes), "{onset}");
+            }
+            assert!(!should_protect_attack(&pcm, 48_000, 251));
+            assert!(!should_protect_attack(&pcm, 44_100, 125));
+            pcm[onset] = 1;
+            assert!(!should_protect_attack(&pcm, 48_000, 125));
+            pcm[3] = 8000;
+            assert!(!should_protect_attack(&pcm, 48_000, 125));
+        }
     }
 
     #[test]

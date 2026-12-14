@@ -2054,6 +2054,33 @@ fn measure_lossy_music() {
     }
 }
 
+fn pre_echo_energy(pcm: &[i32], starts: &[usize], rate: i32) -> f64 {
+    let n = 240;
+    let frames = pcm.len() / (2 * n);
+    let params = StreamParams {
+        sr: 48000,
+        bps: 24,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: false,
+    };
+    let packets = encode_lossy_rust(48000, 24, rate, pcm, frames, n);
+    let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
+    let channels = LossyStreamDecoder::new(params, RefineMode::Standard)
+        .decode_frames(&refs)
+        .unwrap();
+    let mut pre = 0.0;
+    for channel in channels {
+        for &start in starts {
+            pre += channel[start - 192..start]
+                .iter()
+                .map(|&x| f64::from(x).powi(2))
+                .sum::<f64>();
+        }
+    }
+    pre
+}
+
 #[test]
 fn pre_echo_at_every_onset_position_24bit() {
     let n = 240;
@@ -2070,34 +2097,36 @@ fn pre_echo_at_every_onset_position_24bit() {
             pcm[pos + 1] = (0.6 * burst).round() as i32;
         }
     }
-    let params = StreamParams {
-        sr: 48000,
-        bps: 24,
-        interval: 50,
-        raw_mode: false,
-        lossless_enable: false,
-    };
     for (rate, limit) in [
         (400_000, 1.74e13),
         (500_000, 3.99e12),
         (503_000, 3.95e12),
         (800_000, 3.99e10),
     ] {
-        let packets = encode_lossy_rust(48000, 24, rate, &pcm, frames, n);
-        let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
-        let channels = LossyStreamDecoder::new(params, RefineMode::Standard)
-            .decode_frames(&refs)
-            .unwrap();
-        let mut pre = 0.0;
-        for channel in channels {
-            for &start in &starts {
-                pre += channel[start - 192..start]
-                    .iter()
-                    .map(|&x| f64::from(x).powi(2))
-                    .sum::<f64>();
-            }
-        }
+        let pre = pre_echo_energy(&pcm, &starts, rate);
         println!("{rate} bps pre-echo energy {pre}");
         assert!(pre < limit);
     }
+}
+
+#[test]
+fn short_lead_in_limits_pre_echo_at_400_kbps() {
+    let n = 240;
+    let frames = 4 * 66 + 2;
+    let mut pcm = vec![0; frames * n * 2];
+    let mut starts = Vec::new();
+    for k in 0..66 {
+        let start = (4 * k + 2) * n + 4 + k % 11;
+        starts.push(start);
+        let frequency = 0.06 + 2.42 * ((73 * k) % n) as f64 / n as f64;
+        for i in 0..180 {
+            let t = i as f64;
+            let burst = (t * frequency + k as f64 * 1.74).sin() * (-t / 42.0).exp() * 8388607.0;
+            let pos = 2 * (start + i);
+            pcm[pos] = (0.8 * burst).round() as i32;
+            pcm[pos + 1] = (0.6 * burst).round() as i32;
+        }
+    }
+    let pre = pre_echo_energy(&pcm, &starts, 400_000);
+    assert!(pre < 1.4e13, "pre-echo energy {pre}");
 }
