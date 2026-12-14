@@ -1991,8 +1991,13 @@ fn invalid_rate_reinitialization_keeps_stream_geometry() {
 }
 
 #[test]
-#[ignore = "set LHDC_TEST_PCM to a 48 kHz stereo s24le file"]
+#[ignore = "set LHDC_TEST_PCM to a stereo s24le file"]
 fn measure_lossy_music() {
+    let sr = match std::env::var("LHDC_TEST_RATE").as_deref() {
+        Ok("44100") => 44100,
+        Ok("48000") | Err(std::env::VarError::NotPresent) => 48000,
+        _ => panic!("LHDC_TEST_RATE must be 44100 or 48000"),
+    };
     let raw = std::fs::read(std::env::var_os("LHDC_TEST_PCM").unwrap()).unwrap();
     let export = std::env::var_os("LHDC_QUALITY_DIR").map(std::path::PathBuf::from);
     assert_eq!(raw.len() % 6, 0, "incomplete stereo sample");
@@ -2004,7 +2009,7 @@ fn measure_lossy_music() {
     let frames = pcm.len() / (2 * n);
     assert!(frames >= 3);
     let params = StreamParams {
-        sr: 48000,
+        sr,
         bps: 24,
         interval: 50,
         raw_mode: false,
@@ -2017,14 +2022,14 @@ fn measure_lossy_music() {
     let side: Vec<_> = left.iter().zip(&right).map(|(l, r)| l - r).collect();
     println!("kbps,encoded_bps,snr_db,bark_snr_db,nmr_db,side_snr_db");
     for kbps in [160, 256, 320, 400, 500, 600, 700, 800, 900, 1000] {
-        let packets = encode_lossy_rust(48000, 24, kbps * 1000, &pcm, frames, n);
+        let packets = encode_lossy_rust(sr, 24, kbps * 1000, &pcm, frames, n);
         let bytes: usize = packets.iter().map(Vec::len).sum();
         let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
         let [l, r] = LossyStreamDecoder::new(params, RefineMode::Standard)
             .decode_frames(&refs)
             .unwrap();
         assert_eq!((l.len(), r.len()), (samples, samples));
-        let m = compute_quality_metrics(&left, &right, &l, &r, 48000, 24, n);
+        let m = compute_quality_metrics(&left, &right, &l, &r, sr, 24, n);
         let decoded_side: Vec<_> = l.iter().zip(&r).map(|(l, r)| l - r).collect();
         let side_snr = global_snr_db(&side, &decoded_side);
         if let Some(dir) = &export {
@@ -2041,7 +2046,7 @@ fn measure_lossy_music() {
         }
         println!(
             "{kbps},{},{:.4},{:.4},{:.4},{side_snr:.4}",
-            bytes * 1600 / frames,
+            bytes as u64 * 8 * u64::from(sr) / (frames * n) as u64,
             m.global_snr_db,
             m.bark_seg_snr_db,
             m.nmr_db

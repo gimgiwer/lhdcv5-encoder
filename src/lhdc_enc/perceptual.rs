@@ -1503,17 +1503,10 @@ fn refined_error(ws: &PerceptualWorkspace, cutoff: usize, level: f32, mut spare:
 }
 
 fn refinement_steps(enc: &EncoderWorkspace) -> i32 {
-    if use_low_rate_shaping(enc) {
-        2
-    } else if use_mid_rate_refinement(enc)
-        || matches!(
-            (enc.khz, enc.pixel_num, enc.enc_pixel_size_byte),
-            (48_000, 240, 157..=312)
-        )
-    {
-        1
-    } else {
-        0
+    match (enc.khz, enc.pixel_num, enc.enc_pixel_size_byte) {
+        (44_100, 240, 108..=110) | (48_000, 240, 80..=100) => 2,
+        (44_100, 240, 111..=340) | (48_000, 240, 101..=312) => 1,
+        _ => 0,
     }
 }
 
@@ -2029,6 +2022,12 @@ mod tests {
     fn refinement_steps_follow_frame_geometry() {
         let mut enc = EncoderWorkspace::new(96000, 50, 480, 1920, 96);
         for (rate, interval, bytes, expected) in [
+            (44100, 50, 107, 0),
+            (44100, 50, 108, 2),
+            (44100, 50, 110, 2),
+            (44100, 50, 111, 1),
+            (44100, 50, 340, 1),
+            (44100, 50, 341, 0),
             (48000, 50, 79, 0),
             (48000, 50, 80, 2),
             (48000, 50, 100, 2),

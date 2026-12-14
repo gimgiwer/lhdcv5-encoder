@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare LHDC bitrates on local 48 kHz stereo s24le clips."""
+"""Compare LHDC bitrates on local 44.1 or 48 kHz stereo s24le clips."""
 
 import argparse
 import csv
@@ -29,8 +29,11 @@ def score(command: list[str], label: str) -> float:
     return value
 
 
-def wav(source: Path, folder: Path, name: str, channels: int, samples: int) -> str:
+def wav(
+    source: Path, folder: Path, name: str, channels: int, samples: int, rate: int
+) -> str:
     path = folder / f"{name}-{channels}.wav"
+    trim = rate // 10
     # Drop 100 ms at each end and use equal gain for the reference and decoded audio.
     subprocess.run(
         [
@@ -41,13 +44,13 @@ def wav(source: Path, folder: Path, name: str, channels: int, samples: int) -> s
             "-f",
             "s24le",
             "-ar",
-            "48000",
+            str(rate),
             "-ac",
             "2",
             "-i",
             str(source),
             "-af",
-            f"atrim=start_sample=4800:end_sample={samples - 4800},volume=0.91552734375",
+            f"atrim=start_sample={trim}:end_sample={samples - trim},volume=0.91552734375,aresample=48000",
             "-ac",
             str(channels),
             "-c:a",
@@ -61,16 +64,19 @@ def wav(source: Path, folder: Path, name: str, channels: int, samples: int) -> s
 
 
 def measure(
-    clip: Path, folder: Path, model: Path, visqol: str, peaq: str
+    clip: Path, folder: Path, model: Path, visqol: str, peaq: str, rate: int
 ) -> list[list[str]]:
     length = clip.stat().st_size
-    if length % 6 or length < 48000 * 6:
+    if length % 6 or length < rate * 6:
         raise ValueError(
             f"Expected at least one second of complete stereo samples in {clip}"
         )
     samples = length // 1440 * 240 - 96
     env = dict(
-        os.environ, LHDC_TEST_PCM=str(clip.resolve()), LHDC_QUALITY_DIR=str(folder)
+        os.environ,
+        LHDC_TEST_RATE=str(rate),
+        LHDC_TEST_PCM=str(clip.resolve()),
+        LHDC_QUALITY_DIR=str(folder),
     )
     run = subprocess.run(
         [
@@ -93,8 +99,8 @@ def measure(
         stdout=subprocess.PIPE,
         timeout=180 + length // 24000,
     )
-    mono = wav(clip, folder, "reference", 1, samples)
-    stereo = wav(clip, folder, "reference", 2, samples)
+    mono = wav(clip, folder, "reference", 1, samples, rate)
+    stereo = wav(clip, folder, "reference", 2, samples, rate)
     rows = []
     for line in run.stdout.splitlines():
         if not re.match(r"^\d+,", line):
@@ -112,7 +118,7 @@ def measure(
                 "--reference_file",
                 mono,
                 "--degraded_file",
-                wav(pcm, folder, name, 1, samples),
+                wav(pcm, folder, name, 1, samples, rate),
                 "fullband",
                 "--similarity_to_quality_model",
                 str(model),
@@ -120,7 +126,7 @@ def measure(
             "MOS-LQO",
         )
         odg = score(
-            [peaq, stereo, wav(pcm, folder, name, 2, samples)],
+            [peaq, stereo, wav(pcm, folder, name, 2, samples, rate)],
             "Objective Difference Grade",
         )
         rows.append([clip.name, *row, str(mos), str(odg)])
@@ -135,6 +141,9 @@ def main() -> None:
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--visqol", default="visqol")
     parser.add_argument("--peaq", default="peaq")
+    parser.add_argument(
+        "--sample-rate", type=int, choices=(44100, 48000), default=48000
+    )
     args = parser.parse_args()
     writer = csv.writer(sys.stdout)
     writer.writerow(
@@ -153,7 +162,14 @@ def main() -> None:
     for clip in args.clips:
         with tempfile.TemporaryDirectory() as work:
             writer.writerows(
-                measure(clip, Path(work), args.model, args.visqol, args.peaq)
+                measure(
+                    clip,
+                    Path(work),
+                    args.model,
+                    args.visqol,
+                    args.peaq,
+                    args.sample_rate,
+                )
             )
             sys.stdout.flush()
 
