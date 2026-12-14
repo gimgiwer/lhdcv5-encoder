@@ -52,38 +52,28 @@ fn lhdc_enc_nbyte_out(
     enc_arith_base: &mut arith::EncoderBase,
     bit_outputter: &mut BitOutputter,
 ) -> Result<()> {
-    let lossy_uc = enc_text
-        .fdata_enc_buffer
-        .level
-        .fdata_q_quant_bit_num
-        .as_bytes();
-    let umem8: &mut [u8] = enc_text
-        .fdata_enc_buffer
-        .level
-        .fdata_q_quant_2_symbol
-        .as_mut_bytes();
-    let mut enc_arith = arith::Encoder::new(enc_arith_base, umem8);
-    enc_arith.program(
+    let level = &mut enc_text.fdata_enc_buffer.level;
+    let (primary, extra) = level
+        .symbols
+        .get(..level.fdata_q_size as usize)
+        .and_then(|symbols| symbols.split_at_checked(level.valid as usize))
+        .ok_or(Error::BadParams)?;
+    let mut coder = arith::Encoder::new(enc_arith_base, &mut level.arithmetic_bytes);
+    coder.program(
         &enc_text.init_fq_tbl_01,
         enc_text.segment_setting.arith_init_0,
     );
-    for uc in lossy_uc
-        .iter()
-        .take(enc_text.fdata_enc_buffer.level.valid as usize)
-    {
-        enc_arith.symbol_3(*uc as u32)?;
+    for &symbol in primary {
+        coder.symbol_3(u32::from(symbol))?;
     }
-    enc_arith.program(
+    coder.program(
         &enc_text.init_fq_tbl_02,
         enc_text.segment_setting.arith_init_1,
     );
-    let size = (enc_text.fdata_enc_buffer.level.fdata_q_size
-        - enc_text.fdata_enc_buffer.level.valid) as usize;
-    for i in 0..size {
-        enc_arith.symbol_3(lossy_uc[enc_text.fdata_enc_buffer.level.valid as usize + i] as u32)?;
+    for &symbol in extra {
+        coder.symbol_3(u32::from(symbol))?;
     }
-    let i = enc_arith.clear(bit_outputter)?;
-    enc_text.fdata_enc_buffer.level.fdata_q_true_len = i << 3;
+    level.fdata_q_true_len = coder.clear(bit_outputter)? << 3;
     Ok(())
 }
 static LOG_2_TABLE: [u32; 64] = [
@@ -778,5 +768,27 @@ pub fn lhdc_enc_encode(
         ctx.last_frame_ch_lossless = ch_lossless;
         ctx.last_frame_is_raw = false;
         ctx.last_frame_raw_mismatch = raw_mode_active && any_lossy;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entropy_writer_rejects_inconsistent_symbol_counts() {
+        let mut enc = EncoderWorkspace::new(48000, 50, 240, 960, 48);
+        assert_eq!(enc.reset(50, 48000, 24, 2, 125), 0);
+        for (valid, total) in [(5, 4), (4, -1), (-1, 4), (4, i32::MAX)] {
+            enc.fdata_enc_buffer.level.valid = valid;
+            enc.fdata_enc_buffer.level.fdata_q_size = total;
+            let mut base = arith::EncoderBase::default();
+            let mut output = [0; 256];
+            let mut writer = BitOutputter::new(&mut output);
+            assert!(matches!(
+                lhdc_enc_nbyte_out(&mut enc, &mut base, &mut writer),
+                Err(Error::BadParams)
+            ));
+        }
     }
 }

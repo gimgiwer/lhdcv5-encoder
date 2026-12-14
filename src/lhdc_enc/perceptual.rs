@@ -1245,17 +1245,11 @@ fn split_residuals(
     rem_sum
 }
 
-fn generate_prepared_symbols(
-    ws: &mut PerceptualWorkspace,
-    ebuffer: &EncoderWorkspace,
-    valid: usize,
-) -> Option<usize> {
-    let sym_limit = (ebuffer.lossy_symbol_size_top as usize).min(ws.queue2.len());
-    generate_lossy_symbols(
-        &ws.queue1[..valid],
-        ebuffer.segment_setting.codeing_step_0 as usize,
-        &mut ws.queue2[..sym_limit],
-    )
+fn symbol_limit(ws: &PerceptualWorkspace, enc: &EncoderWorkspace) -> usize {
+    usize::try_from(enc.lossy_symbol_size_top)
+        .unwrap_or(0)
+        .min(ws.queue2.len())
+        .min(enc.fdata_enc_buffer.level.symbols.len())
 }
 
 fn measure_lossy_channel_bits(
@@ -1276,7 +1270,12 @@ fn measure_lossy_channel_bits(
     {
         return None;
     }
-    let fdata_q_size = generate_prepared_symbols(ws, ebuffer, valid)?;
+    let limit = symbol_limit(ws, ebuffer);
+    let fdata_q_size = generate_lossy_symbols(
+        &ws.queue1[..valid],
+        ebuffer.segment_setting.codeing_step_0 as usize,
+        &mut ws.queue2[..limit],
+    )?;
     let mut counter = arith::Encoder::new(enc_arith_base, &mut []);
     counter.program(
         &ebuffer.init_fq_tbl_01,
@@ -1292,7 +1291,7 @@ fn measure_lossy_channel_bits(
     if arith_bytes
         > ws.queue2
             .len()
-            .min(ebuffer.fdata_enc_buffer.level.fdata_q_quant_2_symbol.len() * 4)
+            .min(ebuffer.fdata_enc_buffer.level.arithmetic_bytes.len())
             .min(MAX_CH_BYTES + 64)
     {
         return None;
@@ -1602,7 +1601,12 @@ where
         win.symbol_flag,
         win.init_bn_wire,
     );
-    let Some(final_q_size) = generate_prepared_symbols(ws, ebuffer, final_valid) else {
+    let limit = symbol_limit(ws, ebuffer);
+    let Some(final_q_size) = generate_lossy_symbols(
+        &ws.queue1[..final_valid],
+        ebuffer.segment_setting.codeing_step_0 as usize,
+        &mut ebuffer.fdata_enc_buffer.level.symbols[..limit],
+    ) else {
         return -1;
     };
 
@@ -1625,16 +1629,6 @@ where
         *dst = src as i32;
     }
     level.fdata_q_quant_rem[..final_valid].copy_from_slice(&ws.res_bits[..final_valid]);
-    let sym_dst = &mut level.fdata_q_quant_bit_num;
-    for (i, &b) in ws.queue2[..final_q_size].iter().enumerate() {
-        let word_idx = i >> 2;
-        let shift = (i & 3) * 8;
-        if (i & 3) == 0 {
-            sym_dst[word_idx] = 0;
-        }
-        sym_dst[word_idx] |= (b as i32) << shift;
-    }
-
     let mut bo = BitOutputter::new(data_l_out);
     if pack_fn(ebuffer, enc_arith_s, &mut bo, channel as i32) < 0 {
         return -1;

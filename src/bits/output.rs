@@ -13,15 +13,13 @@
 // limitations under the License.
 
 use thiserror::Error;
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::IntoBytes;
 
 pub struct BitOutputter<'a> {
     out: &'a mut [u32],
     write_head: usize,
-    // Bits staged
-    enc_r_d32_l: u32,
-    // Bits valid
-    enc_r_num: u32,
+    pending: u64,
+    pending_bits: u32,
 }
 
 #[derive(Error, Debug)]
@@ -35,108 +33,171 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl<'a> BitOutputter<'a> {
-    pub fn zero_pad(&mut self) -> Result<()> {
-        if self.enc_r_num & 7 != 0 {
-            self.write_bits(0, 8)?;
-        }
-        Ok(())
-    }
-    fn push(&mut self, val: u32) {
-        self.out[self.write_head] = val;
-        self.write_head += 1;
-    }
-    fn full(&self) -> bool {
-        self.write_head >= self.out.len()
-    }
     pub fn new(out: &'a mut [u32]) -> Self {
         Self {
             out,
             write_head: 0,
-            enc_r_d32_l: 0,
-            enc_r_num: 0,
+            pending: 0,
+            pending_bits: 0,
         }
     }
-    pub fn write_bits(&mut self, mut data: u32, bit_len: u32) -> Result<()> {
+
+    pub fn zero_pad(&mut self) -> Result<()> {
+        self.write_bits(0, (8 - self.pending_bits % 8) % 8)
+    }
+
+    pub fn write_bits(&mut self, data: u32, bit_len: u32) -> Result<()> {
         if bit_len > 32 {
             return Err(Error::TooManyBits);
         }
         if bit_len == 0 {
             return Ok(());
         }
-        // TODO(b/454096420) review to see if we can avoid wrapping arith and sign casting
-        let bit_len_l = 32u32.wrapping_sub(self.enc_r_num);
-        let offset = bit_len.wrapping_sub(bit_len_l) as i32;
-        if offset >= 0 && self.full() {
+
+        // Up to 31 pending bits and a full 32-bit field fit in one accumulator.
+        let mask = (1_u64 << bit_len) - 1;
+        let pending = (self.pending << bit_len) | (u64::from(data) & mask);
+        let bits = self.pending_bits + bit_len;
+        if bits.div_ceil(32) as usize > self.out.len() - self.write_head {
             return Err(Error::OutBufOverflow);
         }
-        data &= 0xffffffffu32 >> (32 - bit_len);
-        if offset >= 0 && self.enc_r_num != 0 {
-            let mut mem_data = self.enc_r_d32_l << bit_len_l;
-            mem_data |= data >> offset;
-            self.push(
-                ((mem_data & 0xff000000) >> 24)
-                    | ((mem_data & 0xff0000) >> 8)
-                    | ((mem_data & 0xff00) << 8)
-                    | ((mem_data & 0xff) << 24),
-            );
-            self.enc_r_num = offset as u32;
-            self.enc_r_d32_l = data;
-        } else if offset >= 0 && self.enc_r_num == 0 {
-            self.push(
-                ((data & 0xff000000) >> 24)
-                    | ((data & 0xff0000) >> 8)
-                    | ((data & 0xff00) << 8)
-                    | ((data & 0xff) << 24),
-            );
-        } else {
-            self.enc_r_d32_l <<= bit_len;
-            self.enc_r_d32_l |= data;
-            self.enc_r_num = self.enc_r_num.wrapping_add(bit_len);
+        if bits >= 32 {
+            let word = self
+                .out
+                .get_mut(self.write_head)
+                .ok_or(Error::OutBufOverflow)?;
+            *word = ((pending >> (bits - 32)) as u32).to_be();
+            self.write_head += 1;
+        }
+        self.pending = pending;
+        self.pending_bits = bits % 32;
+        Ok(())
+    }
+
+    pub fn write_bytes(&mut self, mut data: &[u8]) -> Result<()> {
+        let room = (self.out.len() - self.write_head) * 4;
+        if data.len() > room - self.pending_bits.div_ceil(8) as usize {
+            return Err(Error::OutBufOverflow);
+        }
+        while let Some((chunk, rest)) = data.split_first_chunk::<4>() {
+            self.write_bits(u32::from_be_bytes(*chunk), 32)?;
+            data = rest;
+        }
+        for &byte in data {
+            self.write_bits(u32::from(byte), 8)?;
         }
         Ok(())
     }
 
-    pub fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
-        let mut i: usize = 0;
-        // If we still have data stored internally, feed byte by byte until it can be flushed as a
-        // doubleword write.
-        while self.enc_r_num != 0 && i < data.len() {
-            self.write_bits(data[i] as u32, 8)?;
-            i += 1;
-        }
-        // Then, feed doubleword at a time until we can't
-        while i + 4 <= data.len() {
-            if self.full() {
-                return Err(Error::OutBufOverflow);
-            }
-            // TODO(b/454096420) should this be explicitly LE, or does it need to be native endian?
-            // Original was native endian, so it's been preserved for now.
-            let dw = *<u32 as FromBytes>::ref_from_prefix(&data[i..]).unwrap().0;
-            self.push(dw);
-            i += 4;
-        }
-        // Finally, feed the remaining data in
-        while i < data.len() {
-            self.write_bits(data[i] as u32, 8)?;
-            i += 1;
-        }
-        Ok(())
-    }
     pub fn clear(&mut self) -> Result<usize> {
-        let umem8 = self.out[self.write_head..].as_mut_bytes();
-        let mut tmp_bits = 0;
-        if self.enc_r_num != 0 {
-            tmp_bits = self.enc_r_num.div_ceil(8);
-            if tmp_bits as usize > umem8.len() {
-                return Err(Error::OutBufOverflow);
+        let bytes = self.pending_bits.div_ceil(8) as usize;
+        if bytes != 0 {
+            let tail = self.out[self.write_head..]
+                .as_mut_bytes()
+                .get_mut(..bytes)
+                .ok_or(Error::OutBufOverflow)?;
+            let word = (self.pending as u32) << (32 - self.pending_bits);
+            tail.copy_from_slice(&word.to_be_bytes()[..bytes]);
+        }
+        Ok(self.write_head * 4 + bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_ignore_high_bits_and_failed_bulk_writes_commit_no_prefix() {
+        let mut out = [0; 3];
+        let mut writer = BitOutputter::new(&mut out);
+        writer.write_bits(0, 4).unwrap();
+        writer.write_bits(u32::MAX, 4).unwrap();
+        writer.write_bytes(&[1, 2, 3]).unwrap();
+        assert!(matches!(
+            writer.write_bytes(&[9; 9]),
+            Err(Error::OutBufOverflow)
+        ));
+        writer.write_bytes(&[4, 5, 6, 7]).unwrap();
+        assert_eq!(writer.clear().unwrap(), 8);
+        assert_eq!(&out.as_bytes()[..8], &[15, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn rejected_fields_leave_the_partial_word_intact() {
+        let mut out = [0; 2];
+        let mut writer = BitOutputter::new(&mut out);
+        writer.write_bits(5, 3).unwrap();
+        assert!(matches!(writer.write_bits(0, 33), Err(Error::TooManyBits)));
+        assert!(matches!(
+            writer.write_bytes(&[0; 8]),
+            Err(Error::OutBufOverflow)
+        ));
+        writer.write_bytes(&[0xff; 7]).unwrap();
+        assert!(matches!(
+            writer.write_bits(0, 6),
+            Err(Error::OutBufOverflow)
+        ));
+        writer.write_bits(0x11, 5).unwrap();
+        writer.write_bits(0, 0).unwrap();
+        assert!(matches!(
+            writer.write_bits(1, 1),
+            Err(Error::OutBufOverflow)
+        ));
+        assert_eq!(writer.clear().unwrap(), 8);
+        assert_eq!(
+            out.as_bytes(),
+            &[0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf1]
+        );
+    }
+
+    #[test]
+    fn padding_reaches_the_next_byte_boundary_once() {
+        for bits in 0..32 {
+            let mut words = [u32::MAX; 2];
+            let mut writer = BitOutputter::new(&mut words);
+            writer.write_bits(u32::MAX, bits).unwrap();
+            writer.zero_pad().unwrap();
+            writer.zero_pad().unwrap();
+            writer.write_bytes(&[0x59]).unwrap();
+            let len = writer.clear().unwrap();
+            let prefix = bits.div_ceil(8) as usize;
+            assert_eq!(len, prefix + 1);
+            assert_eq!(words.as_bytes()[prefix], 0x59);
+            if bits % 8 != 0 {
+                assert_eq!(words.as_bytes()[prefix - 1], 0xff << (8 - bits % 8));
             }
-            let n = self.enc_r_d32_l << (32 - self.enc_r_num);
-            let x = n.as_bytes();
-            // TODO(b/454096420) this is almost certainly another place where fixed endian should be used
-            for i in 0..tmp_bits as usize {
-                umem8[i] = x[3 - i];
+        }
+    }
+
+    #[test]
+    fn byte_slices_match_individual_bits_at_every_alignment() {
+        let data = [0x1234_5678_u32, 0x9abc_def0, 0x1234_0000, 0xfedc_9876];
+        for offset in 0..4 {
+            for bits in 0..32 {
+                let bytes = &data.as_bytes()[offset..offset + 11];
+                let mut actual = [0; 5];
+                let mut expected = [0u32; 5];
+                let mut writer = BitOutputter::new(&mut actual);
+                writer.write_bits(0xa91b_57dc, bits).unwrap();
+                writer.write_bytes(bytes).unwrap();
+                writer.write_bits(0x1234_5678, 32).unwrap();
+                let len = writer.clear().unwrap();
+                let mut pos: usize = 0;
+                for (value, width) in [(0xa91b_57dc_u32, bits)]
+                    .into_iter()
+                    .chain(bytes.iter().map(|&byte| (u32::from(byte), 8)))
+                    .chain([(0x1234_5678, 32)])
+                {
+                    for shift in (0..width).rev() {
+                        expected.as_mut_bytes()[pos / 8] |=
+                            (((value >> shift) & 1) as u8) << (7 - pos % 8);
+                        pos += 1;
+                    }
+                }
+                assert_eq!(len, pos.div_ceil(8));
+                assert_eq!(actual, expected, "offset={offset}, bits={bits}");
             }
-        };
-        Ok(self.write_head * std::mem::size_of::<u32>() + (tmp_bits as usize))
+        }
     }
 }

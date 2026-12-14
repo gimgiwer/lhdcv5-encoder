@@ -22,8 +22,8 @@ use crate::math::log_2;
 pub struct QuantizationBuffers {
     pub fdata_q_quant: Box<[i32]>,
     pub fdata_q_quant_rem: Box<[i32]>,
-    pub fdata_q_quant_bit_num: Box<[i32]>,
-    pub fdata_q_quant_2_symbol: Box<[u32]>,
+    pub symbols: Box<[u8]>,
+    pub arithmetic_bytes: Box<[u8]>,
     pub valid: i32,
     pub symbol_flag: i32,
     pub fdata_q_size: i32,
@@ -36,15 +36,12 @@ fn copybox<T: Copy>(v: T, count: usize) -> Box<[T]> {
 }
 
 impl QuantizationBuffers {
-    pub fn new(max_frame_size: usize, half_max_lossy_umem8_len: usize) -> Self {
+    pub fn new(max_frame_size: usize, symbol_capacity: usize) -> Self {
         Self {
             fdata_q_quant: copybox(0, max_frame_size),
             fdata_q_quant_rem: copybox(0, max_frame_size),
-            fdata_q_quant_bit_num: copybox(0, half_max_lossy_umem8_len + 1),
-            fdata_q_quant_2_symbol: copybox(
-                0,
-                (half_max_lossy_umem8_len * 2).max(4800).div_ceil(4),
-            ),
+            symbols: copybox(0, symbol_capacity),
+            arithmetic_bytes: copybox(0, symbol_capacity.max(4800)),
             valid: 0,
             symbol_flag: 0,
             fdata_q_size: 0,
@@ -86,7 +83,7 @@ impl FrameWorkspace {
             lossy_jump_adus_parameter: [0; 31],
             lossy_jump_adus_num: 0,
             jump_level_top: 0,
-            level: QuantizationBuffers::new(max_frame_size, max_lossy_umem8_len / 2),
+            level: QuantizationBuffers::new(max_frame_size, max_lossy_umem8_len),
         }
     }
 }
