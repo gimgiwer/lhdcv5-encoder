@@ -94,7 +94,6 @@ pub struct PerceptualWorkspace {
     pub shifted_mdct: Box<[i32]>,
     pub q_abs: Box<[u32]>,
     pub log_q: Box<[i32]>,
-    pub coef: Box<[i32]>,
     pub res_bits: Box<[i32]>,
     pub queue1: Box<[u32]>,
     pub queue2: Box<[u8]>,
@@ -120,7 +119,6 @@ impl PerceptualWorkspace {
             shifted_mdct: vec![0i32; frame_cap].into_boxed_slice(),
             q_abs: vec![0u32; frame_cap].into_boxed_slice(),
             log_q: vec![0i32; frame_cap].into_boxed_slice(),
-            coef: vec![0i32; frame_cap].into_boxed_slice(),
             res_bits: vec![0i32; frame_cap].into_boxed_slice(),
             queue1: vec![0u32; frame_cap].into_boxed_slice(),
             queue2: vec![0u8; sym_cap].into_boxed_slice(),
@@ -1209,14 +1207,14 @@ fn generate_lossy_symbols(
     Some(size2)
 }
 
-fn prepare_symbols(
+fn split_residuals(
     ws: &mut PerceptualWorkspace,
     ebuffer: &EncoderWorkspace,
     cutoff: usize,
     valid: usize,
     symbol_flag: u8,
     init_bn_wire: i32,
-) -> Option<(usize, usize)> {
+) -> usize {
     let start = cutoff - valid;
     let q_slice = &ws.q_abs[start..cutoff];
     let log_slice = &ws.log_q[start..cutoff];
@@ -1226,32 +1224,38 @@ fn prepare_symbols(
         (init_bn_wire.clamp(0, 15)) << 7
     };
 
-    ws.coef[0] = init_bn;
-    let mut rem_sum = 0usize;
-    for i in 0..valid {
-        if i > 0 {
-            let prev_c = ws.coef[i - 1];
-            let lq = log_slice[i - 1];
-            ws.coef[i] = if symbol_flag == 1 {
-                (prev_c * 7 + lq) >> 3
-            } else {
-                (prev_c * 3 + lq * 5) >> 3
-            };
-        }
-        let rb = ((ws.coef[i] + 64) >> 7).clamp(0, 24);
-        ws.res_bits[i] = rb;
-        ws.queue1[i] = q_slice[i] >> rb;
-        rem_sum += rb as usize;
+    let mut predictor = init_bn;
+    let mut rem_sum = 0;
+    for (((&q, &log_q), bits), symbol) in q_slice
+        .iter()
+        .zip(log_slice)
+        .zip(&mut ws.res_bits[..valid])
+        .zip(&mut ws.queue1[..valid])
+    {
+        *bits = ((predictor + 64) >> 7).clamp(0, 24);
+        *symbol = q >> *bits;
+        rem_sum += *bits as usize;
+        predictor = if symbol_flag == 1 {
+            (predictor * 7 + log_q) >> 3
+        } else {
+            (predictor * 3 + log_q * 5) >> 3
+        };
     }
 
+    rem_sum
+}
+
+fn generate_prepared_symbols(
+    ws: &mut PerceptualWorkspace,
+    ebuffer: &EncoderWorkspace,
+    valid: usize,
+) -> Option<usize> {
     let sym_limit = (ebuffer.lossy_symbol_size_top as usize).min(ws.queue2.len());
-    let fdata_q_size = generate_lossy_symbols(
+    generate_lossy_symbols(
         &ws.queue1[..valid],
         ebuffer.segment_setting.codeing_step_0 as usize,
         &mut ws.queue2[..sym_limit],
-    )?;
-
-    Some((fdata_q_size, rem_sum))
+    )
 }
 
 fn measure_lossy_channel_bits(
@@ -1263,8 +1267,16 @@ fn measure_lossy_channel_bits(
     nz_count: usize,
     (symbol_flag, init_bn_wire): (u8, i32),
 ) -> Option<i32> {
-    let (fdata_q_size, rem_sum) =
-        prepare_symbols(ws, ebuffer, cutoff, valid, symbol_flag, init_bn_wire)?;
+    let rem_sum = split_residuals(ws, ebuffer, cutoff, valid, symbol_flag, init_bn_wire);
+    let lsb_sign_bits = (rem_sum + nz_count).max(24) as i32;
+    // The arithmetic stream needs at least one byte. With an explicit initial
+    // value we still need the flag comparison for the neighbor search.
+    if ebuffer.fdata_quant_rem_data_size == 0
+        && ebuffer.header_data_size + lsb_sign_bits + 8 > ebuffer.enc_pixel_size_bits
+    {
+        return None;
+    }
+    let fdata_q_size = generate_prepared_symbols(ws, ebuffer, valid)?;
     let mut counter = arith::Encoder::new(enc_arith_base, &mut []);
     counter.program(
         &ebuffer.init_fq_tbl_01,
@@ -1287,7 +1299,6 @@ fn measure_lossy_channel_bits(
     }
     let arith_bytes = arith_bytes as i32;
 
-    let lsb_sign_bits = (rem_sum + nz_count).max(24) as i32;
     let total_bits = ebuffer.header_data_size + (arith_bytes << 3) + lsb_sign_bits;
     Some(total_bits)
 }
@@ -1590,14 +1601,15 @@ where
         &mut ws.q_abs,
         &mut ws.log_q,
     );
-    let Some((final_q_size, _)) = prepare_symbols(
+    split_residuals(
         ws,
         ebuffer,
         win.cutoff,
         final_valid,
         win.symbol_flag,
         win.init_bn_wire,
-    ) else {
+    );
+    let Some(final_q_size) = generate_prepared_symbols(ws, ebuffer, final_valid) else {
         return -1;
     };
 
@@ -1773,6 +1785,68 @@ where
 mod tests {
     use super::*;
     use crate::lhdc_enc::lhdc_enc_workspace::EncoderWorkspace;
+
+    #[test]
+    fn split_residuals_tracks_both_predictors_after_leading_zeros() {
+        let mut enc = EncoderWorkspace::new(48000, 50, 240, 960, 48);
+        assert_eq!(enc.reset(50, 48000, 24, 2, 160), 0);
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        ws.q_abs[2..11].copy_from_slice(&[0, 3, 7, 255, 1, 0, 17, 222, 127]);
+        for i in 2..11 {
+            ws.log_q[i] = i32::from(log_2(ws.q_abs[i])) << 7;
+        }
+        for (flag, bits, symbols) in [
+            (
+                0,
+                [3, 1, 2, 3, 6, 3, 1, 4, 6],
+                [0, 1, 1, 31, 0, 0, 8, 13, 1],
+            ),
+            (
+                1,
+                [3, 3, 3, 3, 3, 3, 3, 3, 4],
+                [0, 0, 0, 31, 0, 0, 2, 27, 7],
+            ),
+        ] {
+            let count = split_residuals(&mut ws, &enc, 11, 9, flag, 3);
+            assert_eq!(&ws.res_bits[..9], &bits);
+            assert_eq!(&ws.queue1[..9], &symbols);
+            assert_eq!(count, bits.iter().sum::<i32>() as usize);
+        }
+    }
+
+    #[test]
+    fn fixed_predictor_skips_probes_that_cannot_fit() {
+        let mut enc = EncoderWorkspace::new(48000, 50, 240, 960, 48);
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        let mut arith = arith::EncoderBase::default();
+        ws.q_abs[..240].fill(128);
+        ws.log_q[..240].fill(8 << 7);
+        for bytes in [125, 160] {
+            assert_eq!(enc.reset(50, 48000, 24, 2, bytes), 0);
+            let bits = measure_lossy_channel_bits(&mut ws, &enc, &mut arith, 240, 240, 240, (1, 0));
+            if bytes == 125 {
+                assert_eq!(bits, None);
+                let residual = split_residuals(&mut ws, &enc, 240, 240, 1, 0);
+                enc.enc_pixel_size_bits = enc.header_data_size + residual as i32 + 240 + 8;
+                for fits_minimum in [true, false] {
+                    let probe = measure_lossy_channel_bits(
+                        &mut ws,
+                        &enc,
+                        &mut arith,
+                        240,
+                        240,
+                        240,
+                        (1, 0),
+                    );
+                    assert_eq!(probe.is_some(), fits_minimum);
+                    enc.enc_pixel_size_bits -= 1;
+                }
+            } else {
+                // A different initial value can still change the winning flag's bit count.
+                assert!(bits.unwrap() > enc.enc_pixel_size_bits);
+            }
+        }
+    }
 
     #[test]
     fn symbol_limit_retries_with_a_smaller_cutoff() {
