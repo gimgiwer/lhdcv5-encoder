@@ -2070,11 +2070,12 @@ fn pre_echo_energy(pcm: &[i32], starts: &[usize], rate: i32) -> f64 {
         .decode_frames(&refs)
         .unwrap();
     let mut pre = 0.0;
-    for channel in channels {
+    for (ch, channel) in channels.iter().enumerate() {
         for &start in starts {
             pre += channel[start - 192..start]
                 .iter()
-                .map(|&x| f64::from(x).powi(2))
+                .zip(pcm[2 * (start - 192) + ch..].iter().step_by(2))
+                .map(|(&x, &reference)| (f64::from(x) - f64::from(reference)).powi(2))
                 .sum::<f64>();
         }
     }
@@ -2129,4 +2130,31 @@ fn short_lead_in_limits_pre_echo_at_400_kbps() {
     }
     let pre = pre_echo_energy(&pcm, &starts, 400_000);
     assert!(pre < 1.4e13, "pre-echo energy {pre}");
+}
+
+#[test]
+fn attacks_over_bass_limit_error_before_onset() {
+    let n = 240;
+    let mut pcm = Vec::new();
+    for i in 0..(4 * 72 + 2) * n {
+        let phase = i as f64 * 0.013;
+        pcm.push((phase.sin() * 720_000.0) as i32);
+        pcm.push(((phase + 0.2).sin() * 680_000.0) as i32);
+    }
+    let mut starts = Vec::new();
+    for k in 0..72 {
+        let start = (4 * k + 2) * n + (73 * k) % n;
+        starts.push(start);
+        let frequency = 0.14 + 0.027 * k as f64;
+        for i in 0..180 {
+            let t = i as f64;
+            let burst = (t * frequency + k as f64 * 1.71).sin() * (-t / 46.0).exp();
+            pcm[2 * (start + i)] += (burst * 5_300_000.0) as i32;
+            pcm[2 * (start + i) + 1] += (burst * 4_200_000.0) as i32;
+        }
+    }
+    for (rate, limit) in [(256_000, 2.0e14), (400_000, 2.4e13), (500_000, 5.5e12)] {
+        let pre = pre_echo_energy(&pcm, &starts, rate);
+        assert!(pre < limit, "{rate} bps pre-echo energy {pre}");
+    }
 }

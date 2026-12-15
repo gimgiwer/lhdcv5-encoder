@@ -28,35 +28,38 @@ pub static JUMP_TABLE: [i32; 64] = [
     2662, 2829, 3002, 3187, 3386, 3603, 3840, 4096,
 ];
 
+#[derive(Debug, PartialEq, Eq)]
+enum Attack {
+    None,
+    OverBass,
+    Isolated,
+}
+
 pub(crate) fn shaping_strength(pcm: &[i32], enc: &EncoderWorkspace, stereo: f32) -> f32 {
-    if !should_protect_attack(pcm, enc.khz, enc.enc_pixel_size_byte) {
-        stereo
-    } else if use_mid_rate_refinement(enc) {
-        match enc.resolution {
+    match detect_attack(pcm, enc.khz, enc.enc_pixel_size_byte) {
+        Attack::None => stereo,
+        Attack::OverBass => stereo.min(0.5),
+        Attack::Isolated if use_mid_rate_refinement(enc) => match enc.resolution {
             24 => 0.125,
             _ => 0.1875,
-        }
-    } else {
-        0.25
+        },
+        Attack::Isolated => 0.25,
     }
 }
 
-fn should_protect_attack(pcm: &[i32], sample_rate: i32, channel_bytes: i32) -> bool {
+fn detect_attack(pcm: &[i32], sample_rate: i32, channel_bytes: i32) -> Attack {
     // Lower budgets need the full masking curve to preserve audible detail.
-    if channel_bytes < 80 {
-        return false;
+    if channel_bytes < 80 || pcm.len() < 8 {
+        return Attack::None;
     }
+    let frame_48k = sample_rate == 48_000 && pcm.len() == 240;
     // The first block has no predecessor. Only trust an exact silence prefix
     // here, since a quiet tone can also rise rapidly near a zero crossing.
-    if sample_rate == 48_000
-        && pcm.len() == 240
-        && channel_bytes <= 250
-        && pcm[..4].iter().all(|&x| x == 0)
-    {
+    if frame_48k && channel_bytes <= 250 && pcm[..4].iter().all(|&x| x == 0) {
         let block = &pcm[4..30];
         if let Some(first) = block.iter().position(|&x| x != 0) {
             if first + 4 >= 15 {
-                return true;
+                return Attack::Isolated;
             }
             // With less silence, reject a dither-sized precursor to a larger peak.
             let initial = block[first].unsigned_abs();
@@ -66,39 +69,43 @@ fn should_protect_attack(pcm: &[i32], sample_rate: i32, channel_bytes: i32) -> b
                 .max()
                 .unwrap_or(0);
             if initial >= 16 && initial >= peak.div_ceil(64) {
-                return true;
+                return Attack::Isolated;
             }
         }
     }
-    has_isolated_attack(pcm)
-}
 
-fn has_isolated_attack(pcm: &[i32]) -> bool {
-    if pcm.len() < 8 {
-        return false;
-    }
-    // A bass note can hide a sharp onset in the full-band energy.
-    // Require a quiet lead-in too, so tonal beats keep their normal shaping.
+    let check_bass = frame_48k && channel_bytes <= 156;
+    let mut attack = Attack::None;
     let mut last = pcm[0];
     let mut peak_diff = 0.0_f64;
     let mut peak_power = 0.0_f64;
-    pcm.chunks_exact(pcm.len() / 8)
-        .enumerate()
-        .any(|(i, block)| {
-            let mut diff = 0.0;
-            let mut power = 0.0;
-            for &sample in block {
-                let x = f64::from(sample);
-                let d = x - f64::from(last);
-                diff += d * d;
-                power += x * x;
-                last = sample;
-            }
-            let attack = i > 0 && diff > peak_diff * 256.0 && power > peak_power * 4096.0;
-            peak_diff = peak_diff.max(diff);
-            peak_power = peak_power.max(power);
-            attack
-        })
+    for (i, block) in pcm.chunks_exact(pcm.len() / 8).enumerate() {
+        let mut diff = 0.0;
+        let mut power = 0.0;
+        for &sample in block {
+            let x = f64::from(sample);
+            let d = x - f64::from(last);
+            diff += d * d;
+            power += x * x;
+            last = sample;
+        }
+        if i > 0 && diff > peak_diff * 256.0 && power > peak_power * 4096.0 {
+            return Attack::Isolated;
+        }
+        // A sharp hit can stand out over steady bass without a large power jump.
+        // Wait for two smooth blocks and let a later isolated hit take priority.
+        if check_bass
+            && i >= 2
+            && peak_diff * 1024.0 < peak_power
+            && power > peak_power
+            && diff * 8.0 > power
+        {
+            attack = Attack::OverBass;
+        }
+        peak_diff = peak_diff.max(diff);
+        peak_power = peak_power.max(power);
+    }
+    attack
 }
 
 /// Preallocated scratch buffers and cached Bark/ATH tables for zero-allocation
@@ -2076,6 +2083,90 @@ mod tests {
             pcm[120] = 32000;
             assert_eq!(shaping_strength(&pcm, &enc, 0.75), expected);
         }
+    }
+
+    #[test]
+    fn bass_attack_only_limits_shaping_on_supported_frames() {
+        let mut enc = EncoderWorkspace::new(96000, 50, 480, 1920, 96);
+        let bass: [i32; 240] =
+            std::array::from_fn(|i| (100_000.0 * (i as f64 * 0.013).sin()) as i32);
+        for (rate, bytes, expected) in [
+            (48_000, 79, 0.75),
+            (48_000, 80, 0.5),
+            (48_000, 156, 0.5),
+            (48_000, 157, 0.75),
+            (44_100, 125, 0.75),
+        ] {
+            assert_eq!(enc.reset(50, rate, 24, 2, bytes), 0);
+            let mut pcm = bass;
+            assert_eq!(shaping_strength(&pcm, &enc, 0.75), 0.75);
+            pcm[120] += 800_000;
+            assert_eq!(shaping_strength(&pcm, &enc, 0.75), expected);
+            assert_eq!(shaping_strength(&pcm, &enc, 0.375), 0.375);
+        }
+    }
+
+    #[test]
+    fn bass_attack_needs_two_smooth_blocks_and_yields_to_an_isolated_hit() {
+        let mut pcm = [1000; 240];
+        pcm[30] = 9000;
+        assert_eq!(detect_attack(&pcm, 48_000, 125), Attack::None);
+        pcm[30] = 1000;
+        pcm[60] = 9000;
+        assert_eq!(detect_attack(&pcm, 48_000, 125), Attack::OverBass);
+        pcm[120] = 1_000_000;
+        assert_eq!(detect_attack(&pcm, 48_000, 125), Attack::Isolated);
+    }
+
+    #[test]
+    fn bass_attack_rejects_ripple_and_requires_a_sharp_power_rise() {
+        let mut pcm = [32; 240];
+        // Thirty unit steps give exactly 1/1024 of the first block's power.
+        for x in pcm[30..60].iter_mut().step_by(2) {
+            *x -= 1;
+        }
+        pcm[60] = 256;
+        assert_eq!(detect_attack(&pcm, 48_000, 125), Attack::None);
+        pcm[30..60].fill(32);
+        assert_eq!(detect_attack(&pcm, 48_000, 125), Attack::OverBass);
+        pcm[60] = -32;
+        assert_eq!(detect_attack(&pcm, 48_000, 125), Attack::None);
+
+        // A shorter pulse has the same two edges but less total power.
+        pcm.fill(1);
+        pcm[60..74].fill(16);
+        assert_eq!(detect_attack(&pcm, 48_000, 125), Attack::None);
+        pcm[73] = 1;
+        assert_eq!(detect_attack(&pcm, 48_000, 125), Attack::OverBass);
+    }
+
+    #[test]
+    fn isolated_attack_requires_both_energy_ratios_to_exceed_the_threshold() {
+        let mut pcm = [0; 240];
+        pcm[29] = 1;
+        pcm[30..60].fill(17);
+        assert_eq!(detect_attack(&pcm, 44_100, 125), Attack::None);
+        pcm[30..60].fill(0);
+        pcm[30] = 64;
+        assert_eq!(detect_attack(&pcm, 44_100, 125), Attack::None);
+        pcm[30] = 65;
+        assert_eq!(detect_attack(&pcm, 44_100, 125), Attack::Isolated);
+
+        pcm.fill(0);
+        pcm[7] = 16;
+        pcm[8] = 2048;
+        assert_eq!(detect_attack(&pcm, 48_000, 125), Attack::None);
+    }
+
+    // Silence and steady-tone fixtures must never trigger the bass correction.
+    fn should_protect_attack(pcm: &[i32], sample_rate: i32, channel_bytes: i32) -> bool {
+        let attack = detect_attack(pcm, sample_rate, channel_bytes);
+        assert_ne!(attack, Attack::OverBass);
+        attack == Attack::Isolated
+    }
+
+    fn has_isolated_attack(pcm: &[i32]) -> bool {
+        should_protect_attack(pcm, 48_000, 125)
     }
 
     #[test]
