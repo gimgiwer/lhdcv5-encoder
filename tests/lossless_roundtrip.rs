@@ -813,6 +813,115 @@ fn context_lossy_to_lossless_warmup_overflow_recovers_cleanly() {
 }
 
 #[test]
+fn context_recovers_lossless_after_late_mode1_warmup_overflow() {
+    use lhdcv5::lhdc_api::{LHDC_ENC_INTERVAL_10MS, LHDC_QUALITY_LOW};
+    use lhdcv5::lhdc_enc::lossless::nbyte_esti::warmup_fits_mode1;
+
+    let shape = [0, 32, 48, 64, 48, 32, 0, -32, -48, -64, -48, -32];
+    for sr in [44_100, 48_000] {
+        for (bits, impulse, amp, width, late) in
+            [(16, 25_000, 1, 437, 588), (24, 6_400_000, 4, 656, 150_584)]
+        {
+            let params = StreamParams::new(sr, bits, false);
+            let (n, m) = (params.n(), params.m());
+            let step = 16 * sr / n as u32;
+            let mtu = 2 + 2 * width;
+            let current: Vec<_> = (0..n).map(|i| amp * shape[i % shape.len()]).collect();
+            for tap in [2, 7] {
+                let mut prev = vec![0; n];
+                prev[n - 1 - tap] = impulse;
+                let prefix = expected_prefix(&prev[n - m..]);
+                if tap == 7 {
+                    assert_eq!(prefix[..8], [0, 0, 0, 0, 0, 0, 0, -late]);
+                    assert!(warmup_fits_mode1(&prefix, 7, bits as u8));
+                    assert!(!warmup_fits_mode1(&prefix, 8, bits as u8));
+
+                    // Only the streaming encoder retries a failed standard prediction.
+                    let mut standard = LosslessEncoder::new(LosslessConfig {
+                        sample_rate: sr,
+                        bits_per_sample: bits as u8,
+                        interval: 50,
+                        effort: CompressionEffort::Standard,
+                    })
+                    .unwrap();
+                    standard.record_lossy_fallback(0, &prev).unwrap();
+                    let mut out = vec![0; width as usize];
+                    assert_eq!(
+                        standard.encode_channel(0, &current, &mut out),
+                        Err(LosslessError::WarmupOverflow)
+                    );
+                } else {
+                    assert!(!warmup_fits_mode1(&prefix, 5, bits as u8));
+                }
+
+                let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+                ctx.init_encoder(
+                    sr,
+                    bits,
+                    LHDC_QUALITY_LOW,
+                    LHDC_FRAME_5MS,
+                    mtu,
+                    LHDC_ENC_INTERVAL_10MS,
+                )
+                .unwrap();
+                let encode = |ctx: &mut Context, mono: &[i32], count| {
+                    let pcm = mono.iter().flat_map(|&x| [x, -x]).collect::<Vec<_>>();
+                    let mut out = vec![0; mtu as usize];
+                    let (mut bytes, mut frames) = (0, 0);
+                    ctx.enc_process(&pack_pcm(&pcm, bits), &mut out, &mut bytes, &mut frames)
+                        .unwrap();
+                    assert_eq!(frames, count);
+                    decode_packet(&out[..bytes as usize], count as usize, &params).unwrap()
+                };
+
+                assert!(encode(&mut ctx, &vec![0; n], 0).is_empty());
+                let prior = encode(&mut ctx, &prev, 2);
+                assert!(prior.iter().all(|f| f.all_lossy()));
+
+                ctx.set_lossless_enable(true).unwrap();
+                ctx.set_bitrate_bps(step * width).unwrap();
+                let recovered = encode(&mut ctx, &current, 1);
+                assert_eq!(recovered[0].ch_len, width as usize);
+                if tap == 2 {
+                    assert!(recovered[0].all_lossy());
+                    continue;
+                }
+
+                let steady = vec![3; n];
+                let next = encode(&mut ctx, &steady, 1);
+                for (i, sign) in [1, -1].into_iter().enumerate() {
+                    let channel = &recovered[0].channels[i];
+                    assert!(
+                        matches!(
+                            channel.kind,
+                            ChannelKind::Lossless {
+                                lpc_mode: 1,
+                                order: 5..=7,
+                                ..
+                            }
+                        ),
+                        "{sr} Hz S{bits} ch{i}: {:?}",
+                        channel.kind
+                    );
+                    let signed = |xs: &[i32]| xs.iter().map(|&x| x * sign).collect::<Vec<_>>();
+                    assert_eq!(channel.pcm.as_deref(), Some(signed(&current).as_slice()));
+                    let block = channel.block.as_deref().unwrap();
+                    assert_eq!(block.len(), n + m);
+                    assert_eq!(&block[..m], signed(&prefix).as_slice());
+
+                    let channel = &next[0].channels[i];
+                    assert!(matches!(
+                        channel.kind,
+                        ChannelKind::Lossless { lpc_mode: 0, .. }
+                    ));
+                    assert_eq!(channel.pcm.as_deref(), Some(signed(&steady).as_slice()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn context_reinit_resets_overlap_and_mono_lossy_to_lossless_records_ch0() {
     use lhdcv5::enc::{
         context::Context as EncContext,

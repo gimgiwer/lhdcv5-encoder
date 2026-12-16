@@ -258,7 +258,7 @@ impl LosslessEncoder {
         self.encode_channel_stateful(ch, pcm, out, false)
     }
 
-    /// Try the high-effort search only when the standard stream exceeds the budget.
+    /// Retry only if the standard predictor exceeds the frame budget or a warmup field.
     pub(crate) fn encode_channel_recover(
         &mut self,
         ch: usize,
@@ -273,7 +273,7 @@ impl LosslessEncoder {
         ch: usize,
         pcm: &[i32],
         out: &mut [u8],
-        recover_budget: bool,
+        retry_on_overflow: bool,
     ) -> Result<usize, LosslessError> {
         if ch >= MAX_CHANNELS {
             return Err(LosslessError::InvalidChannel { ch });
@@ -283,7 +283,7 @@ impl LosslessEncoder {
         } else {
             1
         };
-        match self.encode_channel_block(ch, pcm, lpc_mode, out, recover_budget) {
+        match self.encode_channel_block(ch, pcm, lpc_mode, out, retry_on_overflow) {
             Ok(used) => {
                 self.ws.ch_prev_was_lossless[ch] = true;
                 Ok(used)
@@ -313,7 +313,7 @@ impl LosslessEncoder {
         pcm: &[i32],
         lpc_mode: u8,
         out: &mut [u8],
-        recover_budget: bool,
+        retry_on_overflow: bool,
     ) -> Result<usize, LosslessError> {
         if ch >= MAX_CHANNELS {
             return Err(LosslessError::InvalidChannel { ch });
@@ -393,9 +393,9 @@ impl LosslessEncoder {
         }
 
         if bps == 24 {
-            self.encode_non_constant::<f64>(block_len, lpc_mode, out, recover_budget)
+            self.encode_non_constant::<f64>(block_len, lpc_mode, out, retry_on_overflow)
         } else {
-            self.encode_non_constant::<f32>(block_len, lpc_mode, out, recover_budget)
+            self.encode_non_constant::<f32>(block_len, lpc_mode, out, retry_on_overflow)
         }
     }
 
@@ -404,7 +404,7 @@ impl LosslessEncoder {
         block_len: usize,
         lpc_mode: u8,
         out: &mut [u8],
-        recover_budget: bool,
+        retry_on_overflow: bool,
     ) -> Result<usize, LosslessError> {
         let bps = self.config.bits_per_sample;
         // Pack strictly within `enc_frm_len` bytes (`out.len() * 8` bits, zero-padded).
@@ -461,7 +461,13 @@ impl LosslessEncoder {
                     out,
                 )
             })();
-            if !recover_budget || !matches!(standard, Err(LosslessError::BudgetOverflow { .. })) {
+            // A shorter predictor can omit a late warmup field without dropping any overlap samples.
+            if !retry_on_overflow
+                || !matches!(
+                    standard,
+                    Err(LosslessError::BudgetOverflow { .. } | LosslessError::WarmupOverflow)
+                )
+            {
                 return standard;
             }
         }
