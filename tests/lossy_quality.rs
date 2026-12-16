@@ -2025,8 +2025,22 @@ fn measure_lossy_music() {
     let left: Vec<_> = reference.iter().step_by(2).copied().collect();
     let right: Vec<_> = reference.iter().skip(1).step_by(2).copied().collect();
     let side: Vec<_> = left.iter().zip(&right).map(|(l, r)| l - r).collect();
+    let rates: Vec<i32> = match std::env::var("LHDC_TEST_KBPS") {
+        Ok(value) => value
+            .split(',')
+            .map(|rate| {
+                rate.parse::<i32>()
+                    .expect("LHDC_TEST_KBPS must contain integers")
+            })
+            .collect(),
+        Err(std::env::VarError::NotPresent) => {
+            vec![160, 256, 320, 400, 500, 600, 700, 800, 900, 1000]
+        }
+        Err(error) => panic!("invalid LHDC_TEST_KBPS: {error}"),
+    };
+    assert!(rates.iter().all(|rate| (64..=1400).contains(rate)));
     println!("kbps,encoded_bps,snr_db,bark_snr_db,nmr_db,side_snr_db");
-    for kbps in [160, 256, 320, 400, 500, 600, 700, 800, 900, 1000] {
+    for kbps in rates {
         let packets = encode_lossy_rust(sr, bits, kbps * 1000, &pcm, frames, n);
         let bytes: usize = packets.iter().map(Vec::len).sum();
         let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();

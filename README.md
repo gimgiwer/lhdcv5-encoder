@@ -132,6 +132,8 @@ For CSV output with ViSQOL-rs 0.4.1 and GstPEAQ, install their command-line tool
 python3 tools/measure_music.py --model /path/to/model.txt --visqol /path/to/visqol --peaq /path/to/peaq clips/*.s24le > results.csv
 ```
 
+Pass `--rates 64,96,128,160,320,500,1000,1400` to choose nominal LHDC rates for the offline encoder. The CSV still reports actual frame bitrate, and this test does not negotiate a receiver or MTU.
+
 For a matched-rate Opus reference, add `--opus` with 48 kHz input and FFmpeg built with libopus. It encodes the same full frames as restricted-low-delay Opus at 5 ms, stereo, CBR, and matches the measured LHDC frame bitrate through 512 kbps to within one encoded byte per 5 ms. Opus packet sizes exclude Ogg framing; LHDC includes its two-byte frame header. Neither rate includes Bluetooth overhead. The same aligned sample interval and gain feed both metrics, with Ogg pre-skip and end trimming applied by the decoder. Rows above the Opus limit have empty Opus columns. This is a fixed-rate codec comparison, not a comparison of adaptive transport behavior or listening scores.
 
 ### Offline hybrid verification

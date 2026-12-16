@@ -65,6 +65,8 @@ def wav(
 
 
 # Opus uses one 5 ms frame per packet here. A one-byte difference is 1600 bps.
+DEFAULT_RATES = (160, 256, 320, 400, 500, 600, 700, 800, 900, 1000)
+
 OPUS_FRAME_SAMPLES = 240
 OPUS_MAX_BPS = 512_000
 OPUS_BYTE_BPS = 8 * 48_000 // OPUS_FRAME_SAMPLES
@@ -195,6 +197,7 @@ def measure(
     compare_opus: bool = False,
     *,
     bits: int = 24,
+    rates: tuple[int, ...] = DEFAULT_RATES,
 ) -> list[list[str]]:
     length = clip.stat().st_size
     if length % 6 or length < rate * 6:
@@ -212,6 +215,7 @@ def measure(
         LHDC_TEST_RATE=str(rate),
         LHDC_TEST_PCM=str(source.resolve()),
         LHDC_TEST_BITS=str(bits),
+        LHDC_TEST_KBPS=",".join(map(str, rates)),
         LHDC_QUALITY_DIR=str(folder),
     )
     run = subprocess.run(
@@ -233,7 +237,7 @@ def measure(
         check=True,
         text=True,
         stdout=subprocess.PIPE,
-        timeout=180 + length // 24000,
+        timeout=180 + length * len(rates) // 240000,
     )
     mono = wav(source, folder, "reference", 1, samples, rate)
     stereo = wav(source, folder, "reference", 2, samples, rate)
@@ -275,9 +279,23 @@ def measure(
             else:
                 opus = ["", "", ""]
         rows.append([clip.name, *row, *scores, *opus])
-    if len(rows) != 10:
-        raise ValueError(f"Expected ten bitrate measurements, got {len(rows)}")
+    if tuple(int(row[1]) for row in rows) != rates:
+        raise ValueError(f"Missing or unexpected bitrate measurements for {clip}")
     return rows
+
+
+def parse_rates(value: str) -> tuple[int, ...]:
+    try:
+        rates = tuple(int(item) for item in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "use comma-separated integer rates in kbps"
+        ) from exc
+    if len(set(rates)) != len(rates) or any(not 64 <= rate <= 1400 for rate in rates):
+        raise argparse.ArgumentTypeError(
+            "rates must be distinct and between 64 and 1400 kbps"
+        )
+    return rates
 
 
 def main() -> None:
@@ -300,6 +318,12 @@ def main() -> None:
         choices=(16, 24),
         default=24,
         help="PCM depth measured from a packed S24 master",
+    )
+    parser.add_argument(
+        "--rates",
+        type=parse_rates,
+        default=DEFAULT_RATES,
+        help="comma-separated nominal LHDC rates in kbps (default: 160 through 1000)",
     )
     args = parser.parse_args()
     if args.opus and args.sample_rate != 48000:
@@ -335,6 +359,7 @@ def main() -> None:
                     args.sample_rate,
                     args.opus,
                     bits=args.bits,
+                    rates=args.rates,
                 )
             )
             sys.stdout.flush()
