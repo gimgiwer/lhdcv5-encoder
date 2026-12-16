@@ -15,7 +15,7 @@ use crate::lhdc_enc::lossless::lpc::{
     levinson, quantize, residuals, taper_half, LpcFloat, QuantLpc, MAX_ORDER, MIN_ORDER,
 };
 use crate::lhdc_enc::lossless::nbyte_esti::{
-    estimate_total_bits, fixed_bit_overhead, select_k_rice, warmup_fits_mode1,
+    estimate_total_bits, fixed_bit_overhead, min_quotient_bits, select_k_rice, warmup_fits_mode1,
 };
 
 pub const MAX_CHANNELS: usize = 2;
@@ -468,7 +468,7 @@ impl LosslessEncoder {
 
         // Reuse the same taper, autocorrelation, LPC sets, and overlap prefix.
         // History is only committed once a complete channel has been packed.
-        let mut best_bits = usize::MAX;
+        let mut cap_bits = budget_bits;
         let mut best_lpc = QuantLpc::CONSTANT;
         let mut best_k = 0u8;
         let mut best_arith_len = 0usize;
@@ -488,32 +488,38 @@ impl LosslessEncoder {
             );
             let k_base = select_k_rice(sum_zz, num_res, bps);
 
-            // Rank candidate k values around k_base using fast entropy estimate.
             let k_lo = k_base.saturating_sub(2);
             let k_hi = (k_base + 2).min(k_max);
+            let extra_zero = (k_base == 3).then_some(0);
+            let min_k = extra_zero.unwrap_or(k_lo);
+            // Each larger k adds one remainder bit per residual. Even an
+            // empty arithmetic stream needs a flush byte.
+            let fixed = fixed_bit_overhead(order, num_res, min_k, lpc_mode, bps);
+            let available = cap_bits.saturating_sub(fixed);
+            if available < 8 || min_quotient_bits(&self.ws.zz[..num_res], min_k) >= available {
+                continue;
+            }
+
+            // Preserve the ranking and tie order, including the extra k=0.
             let mut scored = [(usize::MAX, 0u8); 6];
             let mut n_cand = 0usize;
-            for k in k_lo..=k_hi {
+            for k in (k_lo..=k_hi).chain(extra_zero) {
                 let est = estimate_total_bits(&self.ws.zz[..num_res], order, k, lpc_mode, bps);
                 scored[n_cand] = (est, k);
                 n_cand += 1;
             }
-            if k_lo > 0 && k_base <= 3 {
-                let est = estimate_total_bits(&self.ws.zz[..num_res], order, 0, lpc_mode, bps);
-                scored[n_cand] = (est, 0);
-                n_cand += 1;
-            }
             scored[..n_cand].sort_unstable_by_key(|&(est, _)| est);
 
-            // Run exact range coding on the top 2 k candidates for this order.
             for &(_, k_rice) in scored[..n_cand.min(2)].iter() {
-                let fixed_bits = fixed_bit_overhead(order, num_res, k_rice, lpc_mode, bps);
-                let cap_bits = best_bits.min(budget_bits + 1);
-                if fixed_bits >= cap_bits {
+                // The standard pass already tried this pair at the full budget.
+                if self.config.effort == CompressionEffort::Standard
+                    && order == lev.order
+                    && k_rice == k_base
+                {
                     continue;
                 }
-                let max_arith_bytes =
-                    (budget_bits.saturating_sub(fixed_bits) / 8).min(MAX_CH_BYTES);
+                let fixed_bits = fixed_bit_overhead(order, num_res, k_rice, lpc_mode, bps);
+                let max_arith_bytes = cap_bits.saturating_sub(fixed_bits) / 8;
                 if max_arith_bytes == 0 {
                     continue;
                 }
@@ -522,21 +528,19 @@ impl LosslessEncoder {
                     k_rice,
                     &mut self.ws.arith_buf[..max_arith_bytes],
                 ) {
-                    let total_bits = fixed_bits + arith_len * 8;
-                    if total_bits <= budget_bits && total_bits < best_bits {
-                        best_bits = total_bits;
-                        best_lpc = lpc;
-                        best_k = k_rice;
-                        best_arith_len = arith_len;
-                        self.ws.best_zz[..num_res].copy_from_slice(&self.ws.zz[..num_res]);
-                        self.ws.best_arith_buf[..arith_len]
-                            .copy_from_slice(&self.ws.arith_buf[..arith_len]);
-                    }
+                    // A tie keeps the earlier candidate.
+                    cap_bits = fixed_bits + arith_len * 8 - 1;
+                    best_lpc = lpc;
+                    best_k = k_rice;
+                    best_arith_len = arith_len;
+                    self.ws.best_zz[..num_res].copy_from_slice(&self.ws.zz[..num_res]);
+                    self.ws.best_arith_buf[..arith_len]
+                        .copy_from_slice(&self.ws.arith_buf[..arith_len]);
                 }
             }
         }
 
-        if best_bits == usize::MAX {
+        if best_arith_len == 0 {
             return Err(if saw_warmup_overflow {
                 LosslessError::WarmupOverflow
             } else {
@@ -1148,6 +1152,59 @@ mod tests {
         assert!(used <= 438);
         assert!(enc.is_channel_prev_lossless(0));
         assert_eq!(decode_channel_spec(&ll_buf, 120, 48, 16).unwrap(), pcm1);
+    }
+
+    #[test]
+    fn high_effort_keeps_the_standard_pair_and_breaks_ties_by_order() {
+        let mut enc = LosslessEncoder::new(LosslessConfig {
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            interval: 25,
+            effort: CompressionEffort::High,
+        })
+        .unwrap();
+        // Seed 106 needs the standard pair. Orders 5 and 6 tie on seed 330.
+        for (mut seed, expected) in [(106u32, 137), (330, 139)] {
+            let pcm: [i32; 120] = std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32) >> 24
+            });
+            let mut out = [0; 160];
+            assert_eq!(enc.encode_channel(0, &pcm, &mut out), Ok(expected));
+            assert_eq!(decode_channel_spec(&out, 120, 48, 16).unwrap(), pcm);
+            encoded_data_decrypt(&mut out);
+            assert_eq!(out[0] >> 4, 0b1000, "lossless, mode 0, order 5");
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_the_exact_budget_for_a_full_scale_impulse() {
+        let make = || {
+            LosslessEncoder::new(LosslessConfig {
+                sample_rate: 44100,
+                bits_per_sample: 16,
+                interval: 25,
+                effort: CompressionEffort::Standard,
+            })
+            .unwrap()
+        };
+        let mut pcm = [0; 120];
+        pcm[60] = -32768;
+        let mut out = [0; 132];
+        assert_eq!(
+            make().encode_channel_recover(0, &pcm, &mut out[..131]),
+            Err(LosslessError::BudgetOverflow { budget_bytes: 131 })
+        );
+        assert_eq!(
+            make().encode_channel(0, &pcm, &mut out),
+            Err(LosslessError::BudgetOverflow { budget_bytes: 132 })
+        );
+        assert_eq!(make().encode_channel_recover(0, &pcm, &mut out), Ok(132));
+        assert_eq!(
+            &out[..9],
+            &[0xd9, 0x7f, 0xe7, 0x62, 0xb8, 0xb3, 0x7a, 0x65, 0x28]
+        );
+        assert_eq!(decode_channel_spec(&out, 120, 48, 16).unwrap(), pcm);
     }
 
     #[test]
