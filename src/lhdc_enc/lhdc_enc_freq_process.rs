@@ -102,6 +102,29 @@ impl Top {
         self.prepare_twiddles()
     }
 
+    pub(crate) fn try_copy_scaled_input(&mut self, pcm: &[i32]) -> bool {
+        let shift = self.offset_num;
+        let repeat = &self.frequency_process_ch_num;
+        if pcm.is_empty()
+            || pcm.len() != self.num1 as usize
+            || !(0..32).contains(&shift)
+            || repeat.offset > repeat.repeat_size_top.len()
+        {
+            return false;
+        }
+        let Ok(input) = <[i32]>::mut_from_bytes(self.frequency_buffers.fft_coef_in.as_mut_bytes())
+        else {
+            return false;
+        };
+        let Some(input) = input.get_mut(..pcm.len()) else {
+            return false;
+        };
+        for (dst, &sample) in input.iter_mut().zip(pcm) {
+            *dst = sample << shift;
+        }
+        true
+    }
+
     fn prepare_twiddles(&mut self) {
         self.pos_twid_scalar_shift = calc_pos_twid_scale_int_bits(self.num2);
         let scale = f64::from((1 << self.offset_num) as f32 / self.num2 as f32);
@@ -159,6 +182,14 @@ fn calc_pos_twid_scale_int_bits(n: i32) -> i32 {
 }
 
 pub fn lhdc_enc_lossy_frequency_operation(frequency: &mut Top, _c: i32, output: &mut [i32]) {
+    lhdc_enc_lossy_frequency_operation_prepared(frequency, output, false);
+}
+
+pub(crate) fn lhdc_enc_lossy_frequency_operation_prepared(
+    frequency: &mut Top,
+    output: &mut [i32],
+    input_scaled: bool,
+) {
     let input =
         <[i32]>::mut_from_bytes(frequency.frequency_buffers.fft_coef_in.as_mut_bytes()).unwrap();
 
@@ -171,10 +202,12 @@ pub fn lhdc_enc_lossy_frequency_operation(frequency: &mut Top, _c: i32, output: 
     let num3 = frequency.num3 as usize;
     let num4 = frequency.num4 as usize;
     let freq_repeat = (frequency.frequency_process_ch_num).repeat_size_top();
-    input
-        .iter_mut()
-        .take(num1)
-        .for_each(|x| *x <<= scalar_shift);
+    if !input_scaled {
+        input
+            .iter_mut()
+            .take(num1)
+            .for_each(|x| *x <<= scalar_shift);
+    }
     for i in 0..num4 {
         fft_iv[num3 + i] = -input[num1 - frequency.repeating as usize - 1 - i];
         fft_iv[num2 + i] = -input[num4 - 1 - i];

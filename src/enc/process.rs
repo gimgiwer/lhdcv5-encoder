@@ -229,21 +229,32 @@ fn mdct_and_avg_eng(
         .frequency_process_ch_num
         .set_offset(freqency_ov_top * channel);
 
-    if let Ok(data_in) = <[i32]>::mut_from_bytes(
-        fdata_all_buffer
+    // Keep the unscaled copy on paths that can fail before the frequency shift.
+    let input_scaled = ws
+        .raw_mdct
+        .get(channel)
+        .is_some_and(|raw| raw.len() >= pixel_num)
+        && fdata_all_buffer
             .frequency_mem
-            .frequency_buffers
-            .fft_coef_in
-            .as_mut_bytes(),
-    ) {
-        let ecb_pcm = &fdata_all_buffer.frequency_mem.frequency_buffers.freq_data[pixel_ov_num..];
-        data_in[..pixel_num].copy_from_slice(&ecb_pcm[..pixel_num]);
+            .try_copy_scaled_input(&ch_pcm[..pixel_num]);
+    if !input_scaled {
+        if let Ok(data_in) = <[i32]>::mut_from_bytes(
+            fdata_all_buffer
+                .frequency_mem
+                .frequency_buffers
+                .fft_coef_in
+                .as_mut_bytes(),
+        ) {
+            let ecb_pcm =
+                &fdata_all_buffer.frequency_mem.frequency_buffers.freq_data[pixel_ov_num..];
+            data_in[..pixel_num].copy_from_slice(&ecb_pcm[..pixel_num]);
+        }
     }
     let raw_out = &mut ws.raw_mdct[channel][..pixel_num];
-    lhdc_enc_lossy_frequency_operation(
+    lhdc_enc_lossy_frequency_operation_prepared(
         &mut fdata_all_buffer.frequency_mem,
-        channel as i32,
         raw_out,
+        input_scaled,
     );
     fdata_all_buffer.fdata_enc_buffer.lossy_fdata_ave = cal_avg_eng(
         &fdata_all_buffer.segment_setting,
