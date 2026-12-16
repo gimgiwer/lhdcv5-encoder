@@ -4,11 +4,11 @@ This document specifies the C ABI contract, hybrid ABR/VBR state machine, PipeWi
 
 ## 1. C ABI contract (`lhdcv5BT_*`)
 
-Downstream consumers (`a2dp-codec-lhdc.c` in PipeWire and `a2dp_vendor_lhdcv5` in Android AOSP) link against `liblhdcv5BT_enc`. All exported symbols below follow the C ABI verified across `vendor_ref/aosp-liblhdcv5/aosp/include/lhdcv5BT.h`, `vendor_ref/aosp-lhdc-v525/inc/lhdcv5BT.h` (`liblhdcv5BT_enc.so`), and Savitech AOSP17 (`vendor_ref/savitech-aosp17/external/liblhdcv5/inc/lhdcv5BT.h`).
+The Rust library exports `lhdcv5BT_*` from `liblhdcv5.so` using [this crate's header](../include/lhdcv5BT.h). The table compares it with the vendor interfaces. A matching symbol name does not imply a matching function signature, in particular for `lhdcv5BT_init_encoder` (see Section 1.4).
 
 ### 1.1 Handle lifecycle and core encoding
 
-| Symbol | AOSP Rust signature | Savitech V5.2.5 / V5.3.0.1 signature | Notes |
+| Symbol | This crate's Rust C ABI | Savitech V5.2.5 / V5.3.0.1 signature | Notes |
 | --- | --- | --- | --- |
 | `lhdcv5BT_get_handle` | `int32_t (uint32_t version, HANDLE_LHDC_BT *h)` | `int32_t (int32_t version, HANDLE_LHDC_BT *h)` | Allocates encoder context (`version = 1` for `VERSION_1`). |
 | `lhdcv5BT_free_handle` | `int32_t (HANDLE_LHDC_BT h)` | `int32_t (HANDLE_LHDC_BT h)` | Frees encoder context. |
@@ -25,7 +25,7 @@ Downstream consumers (`a2dp-codec-lhdc.c` in PipeWire and `a2dp_vendor_lhdcv5` i
 | `lhdcv5BT_set_bitrate_bps` | Set target bitrate in bps (`uint32_t bitrate_bps`) | Clamps non-zero values to `[table[min_inx]*1000, table[max_inx]*1000]`; rejects `0` with `-1`; updates `lossless_on` at `>= table[HIGH]*1000` when lossless is enabled. |
 | `lhdcv5BT_set_max_bitrate` | Set ABR/VBR upper ceiling (`bitrate_inx`) | Clamps ceiling; AOSP Rust drops values above `1000`. |
 | `lhdcv5BT_set_min_bitrate` | Set ABR/VBR lower floor (`bitrate_inx`) | Clamps floor. |
-| `lhdcv5BT_adjust_bitrate` | Run internal ABR/VBR step from BT `queueLength` | Invoked by AOSP and optional in PipeWire. |
+| `lhdcv5BT_adjust_bitrate` | Run internal ABR/VBR step from BT `queueLength` | The Savitech AOSP17 caller invokes it in AUTO. The pinned AOSP Rust caller records queue length but leaves the ABR call disabled; pinned upstream PipeWire has no codec feedback callback. |
 | `lhdcv5BT_get_bitrate_inx` | Map kbps (`uint32_t`) to `LHDCV5_QUALITY_*` (`uint32_t *`) | Exported in V5.2.5 `liblhdcv5BT_enc.so` (`0x6020`) and V5.3.0.1. |
 | `lhdcv5BT_set_target_bitrate_inx` | Apply concrete `bitrate_inx` directly (`0..12`) | Exported in V5.2.5 (`0x60d0`) and V5.3.0.1. |
 | `lhdcv5BT_set_lossless_raw_enable` / `lhdcv5BT_get_lossless_raw_enabled` | Toggle and query lossless raw mode (`uint32_t enabled` / `uint32_t *enabled`) | Exported in V5.2.5 (`0x4260`, no-op stub) and V5.3.0.1 (`lhdcv5_util_set_lossless_raw_enabled`). |
@@ -48,14 +48,16 @@ Downstream consumers (`a2dp-codec-lhdc.c` in PipeWire and `a2dp_vendor_lhdcv5` i
 | `6` | `LHDCV5_QUALITY_MID` | `480` | `500` | `480` (44k) / `500` | `500` |
 | `7` | `LHDCV5_QUALITY_HIGH` | `900` | `900` | `1350` | `2700` |
 | `8` | `LHDCV5_QUALITY_HIGH1` | `1000` | `1000` | `1500` | `3000` |
-| `9` | `LHDCV5_QUALITY_HIGH2` (AOSP `AUTO`) | `1100` | `1100` | `1650` | `3300` |
+| `9` | `LHDCV5_QUALITY_HIGH2` | `1100` | `1100` | `1650` | `3300` |
 | `10` | `LHDCV5_QUALITY_HIGH3` | `1200` | `1200` | `1800` | `3600` |
 | `11` | `LHDCV5_QUALITY_HIGH4` | `1300` | `1300` | `1950` | `3900` |
 | `12` | `LHDCV5_QUALITY_HIGH5` | `1400` | `1400` | `2100` | `4200` |
 | `13` | `LHDCV5_QUALITY_AUTO` | `99999` | `99999` | `99999` | `99999` |
 | `14` | `LHDCV5_QUALITY_UNLIMIT` | `1536000` | `1536000` | `1536000` | `1536000` |
 
-**Quality index divergence (`9` vs `13`)**: AOSP Rust `lhdcv5BT.h` defines `LHDC_QUALITY_AUTO = 9` (`LHDCV5_QUALITY_HIGH1 = 8` is the highest concrete lossy tier). In Savitech V5.2.5 and V5.3.0.1, `9..12` are `HIGH2..HIGH5` and `LHDCV5_QUALITY_AUTO = 13`. In `liblhdcv5BT_enc.so` (`0x5cb4`), `lhdcv5BT_init_encoder` intercepts `bitrate_inx == 9` and rewrites it to `13` (`AUTO`) for backward compatibility with AOSP callers passing `9` for ABR. When supporting both callers, keep `13` as `AUTO` and handle PipeWire passing explicit indices (`7..12`) vs an AOSP-compiled caller passing `9` (see Section 4).
+**Stack setting and library index are different.** In [AOSP Android 17 (`c77db469`)](https://android.googlesource.com/platform/packages/modules/Bluetooth/+/c77db469de80f86660bc053bec4dee0c5d4b947c/system/stack/a2dp/a2dp_vendor_lhdcv5_encoder.cc#239), the caller translates `A2DP_LHDC_QUALITY_ABR = 9` to the [library's `LHDC_QUALITY_AUTO = 13`](https://android.googlesource.com/platform/packages/modules/Bluetooth/+/c77db469de80f86660bc053bec4dee0c5d4b947c/system/audio/codecs/lhdcv5/include/lhdcv5_api.h#143) before calling the seven-argument initializer. The Savitech AOSP17 caller at `9ec21b2` does the corresponding translation before its eight-argument call.
+
+The pinned V5.2.5 prebuilt `liblhdcv5BT_enc.so` remaps a library argument of `9` to `13` in its initializer (`0x5cb4..0x5cbc`). **This crate does not alias `9` to AUTO.** Both Rust C init symbols and `lhdcv5BT_set_bitrate` interpret `9` as fixed `HIGH2` and `13` as `AUTO`. A caller that passes a literal `9` to request AUTO must translate it in the caller or rebuild against this header. A blanket remap in the library would break legitimate `HIGH2` requests.
 
 ### 1.4 `lhdcv5BT_init_encoder` signature reconciliation
 
@@ -76,9 +78,9 @@ int32_t lhdcv5BT_init_encoder(
 
 The AOSP17 wrapper calls the eight-argument `lhdcv5_util_init_encoder` with `bitrate_inx` before `frame_duration`. The older V5.2.5 headers `inc/lhdcv5BT.h` and `include/lhdcv5_api.h` declare nine-argument wrapper and utility functions, both ending with `is_br128_enable`. `tools/oracle_driver.c` uses that older utility signature; the declarations do not establish the ABI of the older prebuilt wrapper.
 
-The Rust library keeps the seven-argument AOSP/PipeWire ABI: `lhdcv5BT_init_encoder(handle, sr, bits, bitrate_inx, mtu, interval, is_lossless_enable)`. Existing callers pass zero in the reserved seventh slot and stay lossy. Only pass one for a negotiated lossless configuration.
+The Rust library keeps the seven-argument ABI used by the pinned AOSP Rust caller and [upstream PipeWire](https://github.com/PipeWire/pipewire/blob/9badfb1aab321279029797b7881e4cb4e87e8493/spa/plugins/bluez5/a2dp-codec-lhdc.c#L409-L424): `lhdcv5BT_init_encoder(handle, sr, bits, bitrate_inx, mtu, interval, is_lossless_enable)`. Both callers pass zero in the last slot and stay lossy. PipeWire takes `LHDC_QUALITY_AUTO` from the header it was built against. Only pass one for a negotiated lossless configuration.
 
-`lhdcv5BT_init_encoder_ex` inserts `frame_duration` before `bitrate_inx`. Unlike the vendor API, the Rust streaming encoder accepts only `50`. Use `lhdcv5BT_get_block_Size` for the actual sample count. At 44.1 kHz, 240 samples take about 5.44 ms.
+For the eight-argument layout, call the Rust symbol `lhdcv5BT_init_encoder_ex`. It inserts `frame_duration` before `bitrate_inx`. Do not bind a Savitech eight-argument call to the unsuffixed Rust symbol. Unlike the vendor API, the Rust streaming encoder accepts only `50`. Use `lhdcv5BT_get_block_Size` for the actual sample count. At 44.1 kHz, 240 samples take about 5.44 ms.
 
 ### 1.5 `frame_per_packet` calculation for `3-DH5`
 
@@ -244,7 +246,7 @@ Base crate: `vendor_ref/aosp-liblhdcv5/aosp/` (`Cargo.toml`, `src/lib.rs`, `src/
 | --- | --- | --- | --- |
 | **Frame header v1 vs v2** (`lhdc_enc_header.rs`) | Only `enc_process_header` (v1) exists. `set_hdr_info` omits `0x3ff` masking, so lengths `>= 1024` corrupt `VERSION` bits `[11:10]`. | `enc_process_header_v2` (`0x1a688`) and `enc_modify_enc_frm_len_header_v2` (`0x1a64c`) pack a **13-bit** length across bits `[9:0]` and `[14:12]` (repurposing `JAS`/`AR`/`LARC`), preserving `VERSION \| META` (`0x8c00`), then clear `[14:12]` (`&= 0x8fff`). | Fix `0x3ff` mask in v1; add `enc_process_header_v2` and `enc_modify_enc_frm_len_header_v2`; invoke v2 for lossless 96 kHz and raw PCM fallback. |
 | **Bitrate cap** (`enc/process.rs`) | `lhdc_enc_init` and `lhdc_enc_set_bitrate` originally rejected `bitrate > 1000000`. | Supports up to `1400` kbps (16-bit), `2100` kbps (24-bit 48k), `4200` kbps (24-bit 96k), plus `UNLIMIT = 1536000`. | Cap raised to `6_400_000` bps in `lhdc_enc_init` and `lhdc_enc_set_bitrate`; bitrate table selection caps 192 kHz / 24-bit at `1400` kbps when lossless is inactive. |
-| **Bitrate tables** (`lhdc_api_internal.rs`) | Lacks `HIGH2..HIGH5` lossless rows and `lless24` / `lless24_96k` tables; `AUTO = 9`. | Full 15-entry tables (`LOW0..UNLIMIT`, `900..1400`, `1350..2100`, `2700..4200`); `AUTO = 13`. | 15-entry tables active in `lhdc_api.rs` and `lhdc_api_internal.rs`; `13 = Auto`, `9..12 = High2..High5`. |
+| **Bitrate tables** (`lhdc_api_internal.rs`) | Android 17's library defines `HIGH2 = 9` and `AUTO = 13`; the stack's ABR setting `9` is a separate value (Section 1.3). | Full 15-entry tables (`LOW0..UNLIMIT`, `900..1400`, `1350..2100`, `2700..4200`); `AUTO = 13`. | `13 = AUTO`, `9..12 = HIGH2..HIGH5`. No `9` alias for AUTO. |
 | **Context & workspace fields** (`enc/context.rs`, `lhdc_enc_workspace.rs`) | Only lossy quantization/header state; no lossless enable/raw flags, lossless LPC buffers, or raw PCM fallback path. | `Context` / `workspace` tracks `is_lossless_enable`, `is_lossless_on`, `is_lossless_raw`, `lhdcv5_abr_para_t` lossless/VBR counters, and circular output packet buffer (`cirbuf`). | `Context`, `AbrVbrState`, `CircularBuffer`, and `LosslessEncoder` wired in `enc/context.rs`, `lhdc_api_internal.rs`, `cirbuf.rs`, and `lhdc_enc/lossless/`. |
 | **C ABI symbols** (`ffi.rs`, `include/lhdcv5BT.h`) | Exports 10 `lhdcv5BT_*` functions; `init_encoder` takes 7 args (ignores arg 7 `reserved`). | Adds `lhdcv5BT_set_lossless_raw_enable`, `lhdcv5BT_get_bitrate_inx`, `lhdcv5BT_set_target_bitrate_inx`, `lhdcv5BT_adjust_bitrate` (hybrid), `lhdcv5BT_set_abr_*`, V5.3.0.1 lossless enable/status getters. | Exports 22 `lhdcv5BT_*` shims in `src/ffi.rs` (`include/lhdcv5BT.h`, `lhdcv5.pc.in`, `build.rs` SONAME `liblhdcv5.so`) without panicking on null/overlapping/unaligned pointers; interprets arg 7 of `lhdcv5BT_init_encoder` as `is_lossless_enable` and exports `lhdcv5BT_init_encoder_ex` and `lhdcv5BT_set_bitrate_bps`. |
 
