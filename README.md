@@ -151,7 +151,7 @@ The tool checks the bitrate grid and decoded length (complete 240-sample frames 
 
 ### Offline hybrid verification
 
-At a negotiated compressed-lossless tier, the streaming encoder keeps the standard predictor and Rice parameter whenever they fit. On a channel-budget overflow, it reuses the same LPC analysis and overlap history to try the bounded high-effort parameter search before falling back to RAW or lossy. Neither the accepted frame size nor the decoder syntax changes. This cannot enable lossless on a receiver or MTU that does not support a lossless tier.
+At a negotiated compressed-lossless tier, the streaming encoder keeps the standard predictor and Rice parameter whenever they fit. On a channel-budget overflow, it reuses the same LPC analysis and overlap history to try the bounded high-effort parameter search before falling back to RAW or lossy. Neither the accepted frame size nor the decoder syntax changes. AUTO still needs room for a full tier before promotion. At a manual target, the encoder can trim a frame to the MTU and still carry lossless PCM if compression fits. Neither behavior establishes receiver support.
 
 Set `LHDC_TEST_PCM` to a local file containing packed little-endian 24-bit stereo PCM at 48 kHz. The test reads the file into memory and processes complete 5 ms frames. It runs both the original PCM and a 16-bit truncation at five MTUs with HIGH5 and compressed lossless enabled.
 
