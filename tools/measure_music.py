@@ -39,6 +39,7 @@ def wav(
         [
             "ffmpeg",
             "-nostdin",
+            "-y",
             "-loglevel",
             "error",
             "-f",
@@ -63,8 +64,126 @@ def wav(
     return str(path)
 
 
+# Opus uses one 5 ms frame per packet here. A one-byte difference is 1600 bps.
+OPUS_FRAME_SAMPLES = 240
+OPUS_MAX_BPS = 512_000
+OPUS_BYTE_BPS = 8 * 48_000 // OPUS_FRAME_SAMPLES
+
+
+def opus_reference(
+    clip: Path, folder: Path, target_bps: int, samples: int
+) -> tuple[Path, int]:
+    """Encode the same complete input frames and use Ogg's delay compensation."""
+    frames, remainder = divmod(samples + 96, OPUS_FRAME_SAMPLES)
+    if remainder or not 0 < target_bps <= OPUS_MAX_BPS:
+        raise ValueError("Invalid 48 kHz Opus comparison target or frame count")
+    source_samples = frames * OPUS_FRAME_SAMPLES
+    stream = folder / "reference.opus"
+    decoded = folder / "opus.s24le"
+    ffmpeg = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
+    subprocess.run(
+        [
+            *ffmpeg,
+            "-f",
+            "s24le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
+            str(clip),
+            "-af",
+            f"atrim=end_sample={source_samples}",
+            "-c:a",
+            "libopus",
+            "-application",
+            "lowdelay",
+            "-frame_duration",
+            "5",
+            "-vbr",
+            "off",
+            "-b:a",
+            str(target_bps),
+            str(stream),
+        ],
+        check=True,
+        timeout=120,
+    )
+    sizes = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "packet=size",
+            "-of",
+            "csv=p=0",
+            str(stream),
+        ],
+        text=True,
+        timeout=60,
+    )
+    # ffprobe may include packet side-data names on the same line.
+    packet_sizes = [int(line.split(",", 1)[0]) for line in sizes.splitlines() if line]
+    if len(packet_sizes) < frames or len(set(packet_sizes)) != 1:
+        raise ValueError("Opus did not produce constant-size CBR packets")
+    actual_bps = packet_sizes[0] * OPUS_BYTE_BPS
+    if abs(target_bps - actual_bps) > OPUS_BYTE_BPS:
+        raise ValueError(f"Unmatched bitrate: LHDC={target_bps}, Opus={actual_bps}")
+    subprocess.run(
+        [*ffmpeg, "-i", str(stream), "-c:a", "pcm_s24le", "-f", "s24le", str(decoded)],
+        check=True,
+        timeout=120,
+    )
+    if decoded.stat().st_size != source_samples * 6:
+        raise ValueError(
+            "Decoded Opus length does not match the input after delay compensation"
+        )
+    return decoded, actual_bps
+
+
+def external_scores(
+    pcm: Path,
+    folder: Path,
+    name: str,
+    samples: int,
+    rate: int,
+    model: Path,
+    visqol: str,
+    peaq: str,
+    mono: str,
+    stereo: str,
+) -> list[str]:
+    mos = score(
+        [
+            visqol,
+            "--reference_file",
+            mono,
+            "--degraded_file",
+            wav(pcm, folder, name, 1, samples, rate),
+            "fullband",
+            "--similarity_to_quality_model",
+            str(model),
+        ],
+        "MOS-LQO",
+    )
+    odg = score(
+        [peaq, stereo, wav(pcm, folder, name, 2, samples, rate)],
+        "Objective Difference Grade",
+    )
+    return [str(mos), str(odg)]
+
+
 def measure(
-    clip: Path, folder: Path, model: Path, visqol: str, peaq: str, rate: int
+    clip: Path,
+    folder: Path,
+    model: Path,
+    visqol: str,
+    peaq: str,
+    rate: int,
+    compare_opus: bool = False,
 ) -> list[list[str]]:
     length = clip.stat().st_size
     if length % 6 or length < rate * 6:
@@ -112,24 +231,31 @@ def measure(
         pcm = folder / f"{name}.s24le"
         if pcm.stat().st_size != samples * 6:
             raise ValueError(f"Unexpected decoded length at {name} kbps")
-        mos = score(
-            [
-                visqol,
-                "--reference_file",
-                mono,
-                "--degraded_file",
-                wav(pcm, folder, name, 1, samples, rate),
-                "fullband",
-                "--similarity_to_quality_model",
-                str(model),
-            ],
-            "MOS-LQO",
+        scores = external_scores(
+            pcm, folder, name, samples, rate, model, visqol, peaq, mono, stereo
         )
-        odg = score(
-            [peaq, stereo, wav(pcm, folder, name, 2, samples, rate)],
-            "Objective Difference Grade",
-        )
-        rows.append([clip.name, *row, str(mos), str(odg)])
+        opus = []
+        if compare_opus:
+            if (target_bps := int(row[1])) <= OPUS_MAX_BPS:
+                decoded, actual_bps = opus_reference(clip, folder, target_bps, samples)
+                opus = [
+                    str(actual_bps),
+                    *external_scores(
+                        decoded,
+                        folder,
+                        "opus",
+                        samples,
+                        rate,
+                        model,
+                        visqol,
+                        peaq,
+                        mono,
+                        stereo,
+                    ),
+                ]
+            else:
+                opus = ["", "", ""]
+        rows.append([clip.name, *row, *scores, *opus])
     if len(rows) != 10:
         raise ValueError(f"Expected ten bitrate measurements, got {len(rows)}")
     return rows
@@ -144,7 +270,14 @@ def main() -> None:
     parser.add_argument(
         "--sample-rate", type=int, choices=(44100, 48000), default=48000
     )
+    parser.add_argument(
+        "--opus",
+        action="store_true",
+        help="compare 5 ms Opus CBR up to 512 kbps at 48 kHz",
+    )
     args = parser.parse_args()
+    if args.opus and args.sample_rate != 48000:
+        parser.error("--opus requires 48 kHz PCM to avoid an unequal resampling step")
     writer = csv.writer(sys.stdout)
     writer.writerow(
         [
@@ -158,6 +291,11 @@ def main() -> None:
             "visqol_mono",
             "peaq_stereo",
         ]
+        + (
+            ["opus_encoded_bps", "opus_visqol_mono", "opus_peaq_stereo"]
+            if args.opus
+            else []
+        )
     )
     for clip in args.clips:
         with tempfile.TemporaryDirectory() as work:
@@ -169,6 +307,7 @@ def main() -> None:
                     args.visqol,
                     args.peaq,
                     args.sample_rate,
+                    args.opus,
                 )
             )
             sys.stdout.flush()
