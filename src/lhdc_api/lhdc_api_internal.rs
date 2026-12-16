@@ -321,6 +321,12 @@ fn update_packet_size(handle: &mut Parameters) -> Result<()> {
     let frames = (handle.host_mtu_size / frame_bytes)
         .max(1)
         .min(handle.max_frame_per_interval);
+    // A larger MTU must not delay a rate or format change behind more old frames.
+    let frames = if handle.input_cbuf.is_empty() {
+        frames
+    } else {
+        frames.min(handle.frame_per_packet)
+    };
     handle.frame_per_packet = frames;
     handle.max_frame_per_packet = frames;
     handle.target_mtu_size = handle.encoded_frame_size.min(handle.host_mtu_size / frames);
@@ -673,7 +679,10 @@ impl Parameters {
         self.host_mtu_size = mtu;
         self.lhdc_enc.host_mtu = mtu;
         self.update_frame_info = true;
-        if self.quality_status == LHDC_ENC_IN_QUALITY_AUTO && !self.lhdc_enc.lossless_enable {
+        let next_lossless = self
+            .pending_lossless_on
+            .unwrap_or(self.lhdc_enc.lossless_on);
+        if self.quality_status == LHDC_ENC_IN_QUALITY_AUTO && !next_lossless {
             let limit = self.lossy_limit(u64::from(mtu))?;
             if self.target_bitrate_bps > limit {
                 lhdcv5_encoder_set_bitrate_bps(self, limit)?;

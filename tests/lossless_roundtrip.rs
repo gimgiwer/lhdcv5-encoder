@@ -1879,15 +1879,97 @@ fn queue_auto_visits_each_frame_size_and_honors_caps() {
 
 #[test]
 fn auto_mtu_change_keeps_intermediate_targets_that_fit() {
-    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 1005, false);
-    for _ in 0..910 {
-        ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+    for lossless in [false, true] {
+        let mut ctx = packet_context(LHDC_QUALITY_AUTO, 1005, lossless);
+        if lossless {
+            for _ in 0..301 {
+                ctx.adjust_bitrate_with_capacity(0, 1_102_400).unwrap();
+            }
+            assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (1100, 1));
+            assert_eq!(packet(&mut ctx, 1005).unwrap().len(), 688);
+        }
+        for _ in 0..910 {
+            ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+        }
+        assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (774, 0));
+        ctx.set_current_mtu(530).unwrap();
+        assert_eq!(packet(&mut ctx, 530).unwrap().len(), 486);
+        assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (774, 0));
+        ctx.set_current_mtu(431).unwrap();
+        assert_eq!(packet(&mut ctx, 431).unwrap().len(), 430);
     }
-    ctx.set_current_mtu(530).unwrap();
-    assert_eq!(ctx.last_bitrate(), 774);
-    assert_eq!(packet(&mut ctx, 530).unwrap().len(), 486);
-    ctx.set_current_mtu(431).unwrap();
-    assert_eq!(packet(&mut ctx, 431).unwrap().len(), 430);
+}
+
+#[test]
+fn mtu_updates_finish_partial_hybrid_packets_before_changing_format() {
+    let params = StreamParams::new(48_000, 16, false);
+    let mut out = [0; 2504];
+    let mut encode = |ctx: &mut Context, value: i32| {
+        let pcm = pack_pcm(&[value, -value].repeat(240), 16);
+        let (mut bytes, mut frames) = (0, 0);
+        ctx.enc_process(&pcm, &mut out, &mut bytes, &mut frames)
+            .unwrap();
+        (frames, out[..bytes as usize].to_vec())
+    };
+
+    for (old_mtu, new_mtu) in [(1252, 2504), (2504, 1252)] {
+        let mut ctx = packet_context(LHDC_QUALITY_AUTO, old_mtu, true);
+        ctx.set_min_bitrate_inx(4).unwrap();
+        ctx.set_max_bitrate_inx(8).unwrap();
+        for _ in 0..301 {
+            ctx.adjust_bitrate_with_capacity(0, 1_403_200).unwrap();
+        }
+        assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (1000, 1));
+        assert_eq!(encode(&mut ctx, 17), (0, vec![]));
+        assert!(ctx.set_current_mtu(1251).is_err());
+        assert!(ctx.adjust_bitrate_with_capacity(12, 323_199).is_err());
+        assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (1000, 1));
+        ctx.adjust_bitrate_with_capacity(0, 323_200).unwrap();
+        assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (320, 1));
+        ctx.set_current_mtu(new_mtu).unwrap();
+        let (n, wire) = encode(&mut ctx, 19);
+        assert_eq!((n, wire.len()), (2, 1252), "{old_mtu} -> {new_mtu}");
+        for (frame, sample) in decode_packet(&wire, 2, &params)
+            .unwrap()
+            .iter()
+            .zip([17, 19])
+        {
+            assert_eq!(frame.channels[0].pcm.as_deref(), Some(&[sample; 240][..]));
+            assert_eq!(frame.channels[1].pcm.as_deref(), Some(&[-sample; 240][..]));
+        }
+        for _ in 0..3 {
+            assert_eq!(encode(&mut ctx, 0), (0, vec![]));
+        }
+        let (n, wire) = encode(&mut ctx, 0);
+        assert_eq!((n, wire.len()), (4, 808));
+        assert!(decode_packet(&wire, 4, &params)
+            .unwrap()
+            .iter()
+            .all(|f| f.all_lossy()));
+    }
+
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 665, true);
+    for _ in 0..300 {
+        ctx.adjust_bitrate_with_capacity(0, 902_400).unwrap();
+    }
+    assert_eq!(encode(&mut ctx, 0), (0, vec![]));
+    ctx.adjust_bitrate_with_capacity(0, 902_400).unwrap();
+    ctx.set_current_mtu(1130).unwrap();
+    let (n, wire) = encode(&mut ctx, 0);
+    assert_eq!((n, wire.len()), (2, 504));
+    assert!(decode_packet(&wire, 2, &params)
+        .unwrap()
+        .iter()
+        .all(|f| f.all_lossy()));
+    assert_eq!(encode(&mut ctx, 0), (0, vec![]));
+    let (n, wire) = encode(&mut ctx, 0);
+    assert_eq!((n, wire.len()), (2, 1128));
+    for frame in decode_packet(&wire, 2, &params).unwrap() {
+        assert!(frame
+            .channels
+            .iter()
+            .all(|ch| ch.pcm.as_deref() == Some(&[0; 240][..])));
+    }
 }
 
 #[test]
