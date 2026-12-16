@@ -986,6 +986,55 @@ fn raw_profile_emits_pcm_at_reserved_width() {
 }
 
 #[test]
+fn compressed_profile_keeps_reserved_raw_width() {
+    use lhdcv5::enc::{
+        context::Context as EncContext,
+        process::{lhdc_enc_encode, lhdc_enc_init},
+    };
+
+    let mut ctx = EncContext::new(2, 48_000, 50, 0).unwrap();
+    ctx.set_version(1).unwrap();
+    ctx.lossless_enable = true;
+    ctx.lossless_on = true;
+    ctx.lossless_raw = false;
+    ctx.host_mtu = 962;
+    lhdc_enc_init(2, 16, 48_000, 50, 1_536_000, &mut ctx).unwrap();
+    assert_eq!(
+        (ctx.ebuffer.khz, ctx.ebuffer.enc_pixel_size_byte),
+        (48_000, 480)
+    );
+
+    let mut pcm = [0; 480];
+    pcm[..240].fill(257);
+    pcm[240..].fill(-403);
+    let mut out = [0xa5; 8 + 962 + 8];
+    let mut written = 0;
+    lhdc_enc_encode(&mut pcm, &mut out[8..8 + 962 + 4], &mut written, &mut ctx);
+    assert_eq!(written, 962);
+    assert!(out[..8].iter().chain(&out[8 + 962..]).all(|&b| b == 0xa5));
+
+    let frame = &out[8..8 + 962];
+    // Same header as RAW at this width. The active profile decides the kind.
+    assert_eq!(frame[..2], [0xe0, 0x05]);
+    let params = StreamParams::new(48_000, 16, false);
+    let decoded = decode_frame(frame, &params).unwrap();
+    assert_eq!(
+        (decoded.header_len, decoded.ch_len, decoded.version),
+        (2, 480, 1)
+    );
+    assert_eq!(decoded.channels.len(), 2);
+    for (channel, expected) in decoded.channels.iter().zip([257, -403]) {
+        assert!(matches!(
+            channel.kind,
+            ChannelKind::Lossless { lpc_mode: 0, .. }
+        ));
+        assert_eq!(channel.pcm.as_deref(), Some(&[expected; 240][..]));
+    }
+    assert_eq!(ctx.last_frame_ch_lossless, [true; 2]);
+    assert!(!ctx.last_frame_is_raw);
+}
+
+#[test]
 fn context_reinit_resets_overlap_and_mono_lossy_to_lossless_records_ch0() {
     use lhdcv5::enc::{
         context::Context as EncContext,
