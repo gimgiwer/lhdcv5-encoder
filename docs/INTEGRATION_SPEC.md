@@ -282,22 +282,22 @@ Base crate: `vendor_ref/aosp-liblhdcv5/aosp/` (`Cargo.toml`, `src/lib.rs`, `src/
 
 ### 4.3 Frame header reconciliation details (`lhdc_enc_header.rs`)
 
-Match `liblhdcv5.so` bit-for-bit across all four encoding paths:
-1. **Standard lossy / 48 kHz lossless (`enc_process_header`, `0x1a54c`)**:
+The Rust streaming encoder uses one two-byte outer header per frame. These three cases follow the vendor header layout:
+1. **V1 header (`enc_process_header`, `0x1a54c`)**: Used when neither V2 condition below applies, including compressed lossless at 44.1/48 kHz with RAW inactive.
    - Pack `enc_frm_len_usable & 0x03ff` into `hdr.info[9:0]`. Write `hdr.info` as 2 little-endian bytes (`[lo, hi]`).
-2. **96 kHz lossless (`enc_process_header_v2`, `0x1a688`)**:
+2. **V2 header (`enc_process_header_v2`, `0x1a688`)**: Used when lossless is active with RAW enabled, even if the frame compresses, or when lossless capability is enabled at 96 kHz, including lossy fallback.
    - Preserve `META | VERSION` (`hdr.info & 0x8c00`), pack `len[9:0]` at bits `[9:0]`, pack `(len >> 10) & 0x7` at bits `[14:12]`.
    - Write 2 LE bytes to `encoded_frame[0..2]`, then clear bits `[14:12]` in stored `hdr.info` (`hdr.info &= 0x8fff`).
-3. **Post-encode raw PCM rewrite (`enc_modify_enc_frm_len_header_v2`, `0x1a64c`)**:
-   - When raw PCM fallback triggers in `lhdc_v5_enc_encode` (`0x23314..0x23344`), recompute per-channel `new_len = ((bits + 7) >> 3) * samples_per_frame` (`480` at 48 kHz 16-bit, `720` at 48 kHz 24-bit), update `encoded_frame[0..2]` with the same 13-bit packing + `0x8c00` preserve mask, and clear bits `[14:12]` in stored `hdr.info`.
+3. **RAW PCM length rewrite (`enc_modify_enc_frm_len_header_v2`, `0x1a64c`)**:
+   - When the encoder emits RAW PCM, it writes per-channel `new_len = ((bits + 7) >> 3) * samples_per_frame` (`480` at 48 kHz 16-bit, `720` at 48 kHz 24-bit) using the same V2 packing. The lower-level frame encoder also uses this rewrite when its configured width equals a fitting RAW width. The vendor fallback at `0x23314..0x23344` uses the same rewrite.
    - `LLESS_RAW` frames do not set a distinct header flag bit (`VERSION = 1` in both `0x05b5` and `0x05e0`, `0x0690` and `0x06d0`), and `encoded_data_encrypt` runs on the first 8 bytes of each raw channel. When `raw_mode_enabled` is set, raw vs compressed lossless frames are distinguished by per-channel length (`new_len == ((bits + 7) >> 3) * samples_per_frame`), whereas compressed lossless vs lossy fallback uses bit `0` (MSB of byte `0` of unscrambled channel bytes: `1` = lossless, `0` = lossy MDCT).
-4. **Lossless raw per-channel header (`lhdc_v5_enc_encode_hdr_per_ch`, `0x23350`)**:
-   - Triggered when `lhdcv5_encoder_encode` receives `arg8 != 0` (`is_hdr_per_ch`; `lhdcv5_util_enc_process` at `0x0ede4` passes `0` in V5.2.5). Writes v1 header before `ch0` and duplicates it before `ch1` (`[hdr][ch0][hdr][ch1]`), returning `(hdr_size + ch_len) * ch_num`.
+
+**Vendor-only per-channel header (`lhdc_v5_enc_encode_hdr_per_ch`, `0x23350`)**: With nonzero `arg8` (`is_hdr_per_ch`), the vendor encoder writes `[hdr][ch0][hdr][ch1]` and returns `(hdr_size + ch_len) * ch_num`. The V5.2.5 utility wrapper passes zero, and the Rust encoder does not emit this layout.
 
 ### 4.4 Perceptual lossy pipeline (`perceptual.rs`)
 
-Lossy frames emit standard LHDC v5 syntax decodable by stock firmware while replacing the stock AOSP/Savitech lossy heuristics:
+The Rust encoder emits LHDC v5 lossy framing and replaces the AOSP/Savitech lossy heuristics. Earlier sampled outputs decoded in stock-core emulation; this does not verify all rates or receivers on the current revision.
 - **Lossless gate isolation**: `mdct_and_avg_eng` computes MDCT bins into per-channel `raw_mdct[ch]` and runs stock `cal_avg_eng` so `lossy_fdata_ave <= segment_eng` gating stays unchanged; perceptual shaping runs only on lossy channels.
 - **Psychoacoustic model & beam-search ADM**: computes physical-Hz Bark bands (`khz` actual vs `khz_calc`, skipping inactive 5 ms tail bands above `pixel_num`), asymmetric Bark spreading, SFM tonality, ISO 226/Terhardt ATH, temporal post-masking, and transient onset boosts, then searches `(first_idx in 8..=22, jump[])` through the exact `ADM -> zero-mean -> 4-tap moving_average -> clamp` decoder operator.
 - **Exact rate control & refinement**: `measure_lossy_channel_bits` bisects `offset_size` against exact `arith::Encoder` byte cost (testing `symbol_flag` in `{0, 1}`, optimizing `init_bn`, applying `jump_level_top` for both 16-bit and 24-bit, and pulling `valid` cutoff down smoothly under bit starvation), and `lhdc_enc_lossy_nbyte_out` writes overflow-free 1-bit `u64` refinement bits plus exact tail zero-padding.
-- **Verification (`tests/lossy_quality.rs`, `tests/common/lossy_decoder.rs`)**: standalone Rust lossy decoder validated against all 14 Savitech ARM64 oracle lossy vectors (`0` desyncs) and 156-row benchmark suites (`44.1 / 48 / 96 kHz`, `16 / 24-bit`, `160–1000 kbps`; mean `+4.96 dB` global SNR, `-3.82 dB` NMR on `48 kHz 160–500 kbps` non-tone signals, `-10.16 dB` NMR on `96 kHz 24-bit` non-tone signals, `< 0.33 ms/frame` in release).
+- **Historical verification (`tests/lossy_quality.rs`, `tests/common/lossy_decoder.rs`)**: The standalone Rust decoder decoded all 14 Savitech ARM64 oracle lossy vectors without desyncs. Earlier release benchmarks covered 156 rows (`44.1 / 48 / 96 kHz`, `16 / 24-bit`, `160–1000 kbps`): mean global SNR improved by `4.96 dB` over AOSP, and NMR dropped by `3.82 dB` on `48 kHz 160–500 kbps` non-tone signals and by `10.16 dB` on `96 kHz 24-bit` non-tone signals. Peak encode time was below `0.33 ms/frame` in that benchmark.
