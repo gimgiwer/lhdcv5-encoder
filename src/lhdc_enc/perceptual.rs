@@ -1391,6 +1391,11 @@ fn find_best_entropy_params(
     }
 }
 
+struct EntropyChoice {
+    base: (i32, u8, i32),
+    shorter: Option<(i32, i32)>,
+}
+
 fn refine_entropy_params(
     ws: &mut PerceptualWorkspace,
     ebuffer: &EncoderWorkspace,
@@ -1399,7 +1404,7 @@ fn refine_entropy_params(
     valid: usize,
     nz_count: usize,
     cached: Option<EntropyProbe>,
-) -> Option<(i32, u8, i32)> {
+) -> Option<EntropyChoice> {
     let (mut best_bits, best_flag, nat_wire) = match cached {
         Some(p) => (p.bits, p.flag, p.bn),
         None => {
@@ -1407,9 +1412,13 @@ fn refine_entropy_params(
         }
     };
     if ebuffer.fdata_quant_rem_data_size == 0 {
-        return Some((best_bits, best_flag, nat_wire));
+        return Some(EntropyChoice {
+            base: (best_bits, best_flag, nat_wire),
+            shorter: None,
+        });
     }
     let mut best_bn = nat_wire;
+    let mut shortest = (best_bits, nat_wire);
     let neighbors = [nat_wire - 1, nat_wire + 1]
         .into_iter()
         .filter(|bn| (0..=15).contains(bn));
@@ -1423,13 +1432,19 @@ fn refine_entropy_params(
             nz_count,
             (best_flag, bn),
         ) {
+            if bits < shortest.0 {
+                shortest = (bits, bn);
+            }
             if bits + 4 < best_bits {
                 best_bits = bits;
                 best_bn = bn;
             }
         }
     }
-    Some((best_bits, best_flag, best_bn))
+    Some(EntropyChoice {
+        base: (best_bits, best_flag, best_bn),
+        shorter: (shortest.0 < best_bits).then_some(shortest),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1559,7 +1574,10 @@ fn refine_winning_offset(
             &mut ws.q_abs,
             &mut ws.log_q,
         );
-        if let Some((bits, flag, bn)) = refine_entropy_params(
+        if let Some(EntropyChoice {
+            base: (bits, flag, bn),
+            shorter,
+        }) = refine_entropy_params(
             ws,
             ebuffer,
             enc_arith_s,
@@ -1578,6 +1596,19 @@ fn refine_winning_offset(
             };
             if score < best_score {
                 best_score = score;
+                // The four-bit predictor is already in every long-frame header.
+                // Keep the scale ranking, but use spare bits when they reduce error.
+                let bn = match shorter {
+                    Some((cost, next))
+                        if extra > 0
+                            && enc_pixel_size_bits - bits < nz_count as i32
+                            && refined_error(ws, win.cutoff, lvl, enc_pixel_size_bits - cost)
+                                < score =>
+                    {
+                        next
+                    }
+                    _ => bn,
+                };
                 best_probe = WinnerParams {
                     offset_size: probe_off,
                     cutoff: win.cutoff,
@@ -1905,7 +1936,7 @@ mod tests {
         assert_eq!(enc.reset(50, 48000, 24, 2, 250), 0);
         let mut ws = PerceptualWorkspace::new(240, 4800);
         let mut arith = arith::EncoderBase::default();
-        // A four-bit saving is a tie under the existing refinement policy.
+        // A four-bit saving is a tie when ranking offsets.
         for (first, step, saved, delta) in [(7, 5, 6, 1), (64, 15, 6, -1), (256, 15, 0, 0)] {
             for i in 0..240 {
                 let q = if i == 0 {
@@ -1927,7 +1958,7 @@ mod tests {
             let refined =
                 refine_entropy_params(&mut ws, &enc, &mut arith, 240, 240, 240, Some(probe))
                     .unwrap();
-            assert_eq!(refined, (bits - saved, flag, bn + delta));
+            assert_eq!(refined.base, (bits - saved, flag, bn + delta));
         }
     }
 
@@ -1939,7 +1970,7 @@ mod tests {
         for (i, bin) in ws.shifted_mdct[..240].iter_mut().enumerate() {
             *bin = ((i * 12973 % 65537) as i32 - 32768) * 1024;
         }
-        for bytes in [80, 125, 160, 221, 250, 312] {
+        for bytes in [80, 125, 160, 183, 221, 250, 279, 309, 312] {
             assert_eq!(enc.reset(50, 48000, 24, 2, bytes), 0);
             let budget = enc.enc_pixel_size_bits;
             let search = bisect_offset_size(&mut ws, &mut enc, &mut arith, 0, 240, 240, budget);
@@ -1956,11 +1987,39 @@ mod tests {
                 refine_winning_offset(&mut ws, &mut enc, &mut arith, 0, 240, budget, search);
             let fresh = refine_winning_offset(&mut ws, &mut enc, &mut arith, 0, 240, budget, empty);
             assert_eq!(cached, fresh, "{bytes} bytes");
-            if bytes == 221 {
-                assert_eq!(fresh.init_bn_wire, 5);
-            }
-            if bytes == 312 {
-                assert_eq!((fresh.offset_size, fresh.init_bn_wire), (351, 7));
+            let choice = (fresh.offset_size, fresh.init_bn_wire);
+            match bytes {
+                183 => assert_eq!(choice, (424, 4)), // One extra refinement bit.
+                221 => assert_eq!(fresh.init_bn_wire, 5),
+                // Saving four bits helps at 309 bytes, but raises the error at 279.
+                279 => {
+                    assert_eq!(choice, (371, 6));
+                    let lvl = enc.level_table.level(371);
+                    let (valid, nz) = quantize_shifted_bins(
+                        &ws.shifted_mdct,
+                        240,
+                        240,
+                        lvl,
+                        &mut ws.q_abs,
+                        &mut ws.log_q,
+                    );
+                    let costs = [6, 7].map(|bn| {
+                        measure_lossy_channel_bits(
+                            &mut ws,
+                            &enc,
+                            &mut arith,
+                            240,
+                            valid,
+                            nz,
+                            (fresh.symbol_flag, bn),
+                        )
+                    });
+                    assert_eq!(costs, [Some(2223), Some(2219)]);
+                    assert!(refined_error(&ws, 240, lvl, 9) < refined_error(&ws, 240, lvl, 13));
+                }
+                309 => assert_eq!(choice, (352, 8)),
+                312 => assert_eq!(choice, (351, 8)),
+                _ => {}
             }
         }
     }
