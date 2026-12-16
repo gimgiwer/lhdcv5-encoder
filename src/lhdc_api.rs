@@ -278,6 +278,7 @@ impl Context {
         self.set_max_bitrate_inx(max_bitrate_inx)
     }
 
+    /// Change lossless capability for the next packet, preserving any packet in progress.
     pub fn set_lossless_enable(&mut self, enabled: bool) -> Result<()> {
         if self.enc_type != 1 {
             return Err(Error::InvalidCodec);

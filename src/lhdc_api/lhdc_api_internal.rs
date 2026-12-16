@@ -236,6 +236,7 @@ pub struct Parameters {
     pub encoded_frame_size: u32,
     pub max_frame_per_interval: u32,
     pub update_frame_info: bool,
+    pending_lossless_enable: Option<bool>,
     pub pending_lossless_on: Option<bool>,
     pub pending_lossless_raw: Option<bool>,
     pub lhdc_enc: Context,
@@ -285,6 +286,7 @@ impl Parameters {
             samples_per_frame: 0,
             target_mtu_size: 0,
             update_frame_info: false,
+            pending_lossless_enable: None,
             pending_lossless_on: None,
             pending_lossless_raw: None,
             max_frame_per_interval: 0,
@@ -480,6 +482,7 @@ impl Parameters {
                 .min(self.bitrate_table[self.auto_ceiling() as usize]);
         }
         self.target_bitrate_bps = self.last_bitrate * 1000;
+        self.pending_lossless_enable = None;
         self.pending_lossless_on = None;
         self.pending_lossless_raw = None;
         lhdc_enc_init(
@@ -614,9 +617,19 @@ impl Parameters {
     }
 
     pub fn set_lossless_enable(&mut self, enabled: bool) -> Result<()> {
-        if self.abr.is_lless_enabled == u32::from(enabled) {
+        let changed = self.abr.is_lless_enabled != u32::from(enabled);
+        if !self.input_cbuf.is_empty() {
+            // Capability also selects the header at 96 kHz, even for lossy frames.
+            self.pending_lossless_enable = changed.then_some(enabled);
             return Ok(());
         }
+        self.pending_lossless_enable = None;
+        if !changed {
+            return Ok(());
+        }
+        let next_lossless = self
+            .pending_lossless_on
+            .unwrap_or(self.lhdc_enc.lossless_on);
         self.abr.is_lless_enabled = if enabled { 1 } else { 0 };
         let capable = is_lossless_supported(self.sample_rate, self.bits_per_sample);
         let active = enabled && capable;
@@ -639,8 +652,15 @@ impl Parameters {
             self.apply_or_defer_lossless_on(true);
         }
 
-        let new_bitrate = self.bitrate_table[cur_inx as usize];
-        let new_bps = new_bitrate.wrapping_mul(1000);
+        let new_bps = if self.quality_status == LHDC_ENC_IN_QUALITY_AUTO && !next_lossless {
+            // A capability change need not quantize an existing lossy target to a tier.
+            let minimum = self.bitrate_table[self.min_bitrate_inx as usize] * 1000;
+            let maximum = self.bitrate_table[self.max_bitrate_inx as usize] * 1000;
+            self.target_bitrate_bps.clamp(minimum, maximum)
+        } else {
+            self.bitrate_table[cur_inx as usize] * 1000
+        };
+        let new_bitrate = (new_bps + 500) / 1000;
         if new_bitrate != self.last_bitrate || new_bps != self.target_bitrate_bps {
             self.last_bitrate = new_bitrate;
             self.target_bitrate_bps = new_bps;
@@ -866,6 +886,10 @@ pub fn lhdcv5_encoder_encode(
     let samples_per_frame = lhdcv5_encoder_get_frame_len(lhdc)?;
     if lhdc.input_cbuf.is_empty() {
         let mut recalc_fpp = false;
+        if let Some(enable) = lhdc.pending_lossless_enable.take() {
+            lhdc.set_lossless_enable(enable)?;
+            recalc_fpp = true;
+        }
         if let Some(ll_raw) = lhdc.pending_lossless_raw.take() {
             lhdc.abr.is_lless_raw = if ll_raw { 1 } else { 0 };
             lhdc.lhdc_enc.lossless_raw = ll_raw;

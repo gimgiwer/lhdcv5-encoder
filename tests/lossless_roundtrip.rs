@@ -6,8 +6,8 @@ use common::ref_decoder::{
 use common::signals::{dc, frame_ch, impulse, silence, sine_mono, sine_stereo, white_noise};
 use common::vectors::pack_pcm;
 use lhdcv5::lhdc_api::{
-    Context, LHDC_ENC_INTERVAL_20MS, LHDC_FRAME_5MS, LHDC_QUALITY_AUTO, LHDC_QUALITY_HIGH5,
-    LHDC_VERSION_1,
+    Context, LHDC_ENC_INTERVAL_20MS, LHDC_FRAME_5MS, LHDC_QUALITY_AUTO, LHDC_QUALITY_HIGH,
+    LHDC_QUALITY_HIGH5, LHDC_VERSION_1,
 };
 use lhdcv5::lhdc_enc::lhdc_enc_header::{
     enc_modify_enc_frm_len_header_v2, enc_process_header, enc_process_header_v2, Header,
@@ -1001,6 +1001,158 @@ fn packet_repeated_lossless_setting_keeps_exact_target() {
     ctx.set_lossless_enable(true).unwrap();
     assert_eq!(ctx.last_bitrate(), 750);
     assert_eq!(ctx.lossless_status(), 0);
+}
+
+#[test]
+fn auto_lossless_request_keeps_intermediate_lossy_packets() {
+    for bits in [16, 24] {
+        let make_context = || {
+            let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+            ctx.init_encoder_ex(
+                48_000,
+                bits,
+                LHDC_QUALITY_AUTO,
+                LHDC_FRAME_5MS,
+                1000,
+                10,
+                false,
+            )
+            .unwrap();
+            for _ in 0..910 {
+                ctx.adjust_bitrate_with_capacity(0, 780_000).unwrap();
+            }
+            ctx
+        };
+        let mut ctx = make_context();
+        let mut control = make_context();
+        let pcm = pack_pcm(&sine_stereo(1, 240, bits, 440.0, 880.0, 0.3), bits);
+        let encode = |ctx: &mut Context| {
+            let mut out = [0; 1000];
+            let (mut bytes, mut frames) = (0, 0);
+            ctx.enc_process(&pcm, &mut out, &mut bytes, &mut frames)
+                .unwrap();
+            (frames, out[..bytes as usize].to_vec())
+        };
+        for request in [true, false] {
+            ctx.set_lossless_enable(request).unwrap();
+            let (frames, wire) = encode(&mut ctx);
+            assert_eq!((ctx.last_bitrate(), frames, wire.len()), (774, 0, 0));
+            assert_eq!(encode(&mut control), (0, vec![]));
+            let expected = encode(&mut control);
+            assert_eq!((expected.0, expected.1.len()), (2, 972));
+            assert_eq!(encode(&mut ctx), expected, "{bits} bits");
+            assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (774, 0));
+        }
+        assert_eq!(encode(&mut ctx), (0, vec![]));
+        assert_eq!(encode(&mut control), (0, vec![]));
+        ctx.set_lossless_enable(true).unwrap();
+        ctx.set_lossless_enable(false).unwrap();
+        assert_eq!(encode(&mut ctx), encode(&mut control));
+        assert_eq!(encode(&mut ctx), encode(&mut control));
+        assert_eq!(encode(&mut ctx), encode(&mut control));
+    }
+}
+
+#[test]
+fn auto_lossless_request_finishes_partial_extended_packet() {
+    let params = StreamParams::new(96_000, 24, false);
+    let mut out = [0; 4128];
+    let mut encode = |ctx: &mut Context, value: i32| {
+        let pcm = pack_pcm(&[value, -value].repeat(480), 24);
+        let (mut bytes, mut frames) = (0, 0);
+        ctx.enc_process(&pcm, &mut out, &mut bytes, &mut frames)
+            .unwrap();
+        (frames, out[..bytes as usize].to_vec())
+    };
+    let check_exact = |wire: Vec<u8>, samples| {
+        assert_eq!(wire.len(), 4128);
+        for encoded in wire.chunks_exact(2064) {
+            assert_ne!(u16::from_le_bytes([encoded[0], encoded[1]]) & 0x7000, 0);
+        }
+        for (frame, sample) in decode_packet(&wire, 2, &params)
+            .unwrap()
+            .iter()
+            .zip(samples)
+        {
+            assert_eq!(frame.ch_len, 1031);
+            assert_eq!(frame.channels[0].pcm.as_deref(), Some(&[sample; 480][..]));
+            assert_eq!(frame.channels[1].pcm.as_deref(), Some(&[-sample; 480][..]));
+        }
+    };
+    for cancel in [false, true] {
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(
+            96_000,
+            24,
+            LHDC_QUALITY_AUTO,
+            LHDC_FRAME_5MS,
+            4128,
+            LHDC_ENC_INTERVAL_20MS,
+            true,
+        )
+        .unwrap();
+        for _ in 0..301 {
+            ctx.adjust_bitrate_with_capacity(0, 3_302_400).unwrap();
+        }
+        assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (3300, 1));
+        assert_eq!(encode(&mut ctx, 17), (0, vec![]));
+        let (old_target, new_target, new_packet) = if cancel {
+            (3300, 1100, 2752)
+        } else {
+            ctx.adjust_bitrate_with_capacity(0, 3_001_600).unwrap();
+            (3000, 1000, 2504)
+        };
+        ctx.set_lossless_enable(false).unwrap();
+        if cancel {
+            ctx.set_lossless_enable(true).unwrap();
+        } else {
+            ctx.set_current_mtu(4200).unwrap();
+        }
+        let (frames, wire) = encode(&mut ctx, 19);
+        assert_eq!(frames, 2);
+        check_exact(wire, [17, 19]);
+        assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (old_target, 1));
+        if cancel {
+            assert_eq!(encode(&mut ctx, 21), (0, vec![]));
+            let (frames, wire) = encode(&mut ctx, 23);
+            assert_eq!(frames, 2);
+            check_exact(wire, [21, 23]);
+            ctx.set_lossless_enable(false).unwrap();
+            assert_eq!(ctx.lossless_status(), 0);
+        }
+        for _ in 0..3 {
+            assert_eq!(encode(&mut ctx, 0), (0, vec![]));
+        }
+        let (frames, wire) = encode(&mut ctx, 0);
+        assert_eq!((frames, wire.len()), (4, new_packet));
+        let lossy = StreamParams {
+            lossless_enable: false,
+            ..params
+        };
+        assert!(decode_packet(&wire, 4, &lossy)
+            .unwrap()
+            .iter()
+            .all(|f| f.all_lossy()));
+        assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (new_target, 0));
+        if !cancel {
+            assert_eq!(encode(&mut ctx, 29), (0, vec![]));
+            ctx.set_lossless_enable(true).unwrap();
+            ctx.init_encoder_ex(
+                96_000,
+                24,
+                LHDC_QUALITY_HIGH,
+                LHDC_FRAME_5MS,
+                1000,
+                LHDC_ENC_INTERVAL_20MS,
+                false,
+            )
+            .unwrap();
+            let (frames, wire) = encode(&mut ctx, 0);
+            assert_eq!((frames, wire.len()), (1, 564));
+            assert!(decode_frame(&wire, &lossy).unwrap().all_lossy());
+            assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (900, 0));
+        }
+    }
 }
 
 #[test]
