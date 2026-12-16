@@ -922,6 +922,70 @@ fn context_recovers_lossless_after_late_mode1_warmup_overflow() {
 }
 
 #[test]
+fn raw_profile_emits_pcm_at_reserved_width() {
+    use lhdcv5::enc::{
+        context::Context as EncContext,
+        process::{lhdc_enc_encode, lhdc_enc_init, lhdc_enc_set_bitrate},
+    };
+
+    let mut ctx = EncContext::new(2, 48_000, 50, 0).unwrap();
+    ctx.set_version(1).unwrap();
+    ctx.lossless_enable = true;
+    ctx.lossless_on = true;
+    ctx.lossless_raw = true;
+    ctx.host_mtu = 962;
+    lhdc_enc_init(2, 16, 48_000, 50, 1_532_800, &mut ctx).unwrap();
+    let params = StreamParams::new(48_000, 16, true);
+
+    for (rate, width, header, mode) in [
+        (1_532_800, 479, [0xdf, 0x05], Some(0)),
+        (1_536_000, 480, [0xe0, 0x05], None),
+        (1_532_800, 479, [0xdf, 0x05], Some(1)),
+    ] {
+        lhdc_enc_set_bitrate(rate, &mut ctx).unwrap();
+        let mut pcm = [0; 480];
+        let mut out = [0xa5; 2048];
+        let mut written = 0;
+        lhdc_enc_encode(&mut pcm, &mut out, &mut written, &mut ctx);
+        assert_eq!(written as usize, 2 + 2 * width);
+        assert_eq!(out[..2], header);
+        let (frame, guard) = out.split_at(written as usize);
+        assert!(guard.iter().all(|&b| b == 0xa5));
+        let decoded = decode_frame(frame, &params).unwrap();
+        assert_eq!(decoded.ch_len, width);
+        for (i, ch) in decoded.channels.iter().enumerate() {
+            let samples = ch.pcm.as_deref().unwrap();
+            assert_eq!(samples.len(), 240);
+            assert!(
+                samples.iter().all(|&x| x == 0),
+                "W{width} ch{i}, first decoded sample: {}",
+                samples[0]
+            );
+            if let Some(expected) = mode {
+                assert!(
+                    matches!(ch.kind, ChannelKind::Lossless { lpc_mode, .. } if lpc_mode == expected)
+                );
+                let block = ch.block.as_deref().unwrap();
+                assert_eq!(block.len(), if expected == 1 { 336 } else { 240 });
+                assert!(block.iter().all(|&x| x == 0));
+            } else {
+                assert_eq!(ch.kind, ChannelKind::Raw);
+            }
+            assert_eq!(
+                ctx.lossless_enc
+                    .as_ref()
+                    .unwrap()
+                    .is_channel_prev_lossless(i),
+                mode.is_some()
+            );
+        }
+        assert_eq!(ctx.last_frame_is_raw, mode.is_none());
+        assert_eq!(ctx.last_frame_ch_lossless, [mode.is_some(); 2]);
+        assert!(!ctx.last_frame_raw_mismatch);
+    }
+}
+
+#[test]
 fn context_reinit_resets_overlap_and_mono_lossy_to_lossless_records_ch0() {
     use lhdcv5::enc::{
         context::Context as EncContext,

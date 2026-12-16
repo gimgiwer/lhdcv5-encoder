@@ -652,6 +652,8 @@ pub fn lhdc_enc_encode(
         && raw_ch_len <= MAX_CH_BYTES
         && (header_size as usize + ch_num * raw_ch_len) <= ctx.host_mtu as usize
         && (ch_num * raw_ch_len) <= payload_out.len();
+    // RAW-capable decoders identify raw PCM by the channel length.
+    let force_raw = raw_fits_mtu && copy_len == raw_ch_len;
 
     let mut ch_lossless = [false; 2];
     for ch in 0..ch_num {
@@ -665,8 +667,10 @@ pub fn lhdc_enc_encode(
             &mut ctx.encoded_data_ch1[..]
         };
 
-        let can_try_lossless =
-            bps_per_ch >= 200_000 && avg_eng <= segment_eng && copy_len <= MAX_CH_BYTES;
+        let can_try_lossless = !force_raw
+            && bps_per_ch >= 200_000
+            && avg_eng <= segment_eng
+            && copy_len <= MAX_CH_BYTES;
         if can_try_lossless {
             if let Some(ll) = ctx.lossless_enc.as_mut() {
                 ch_lossless[ch] = ll
