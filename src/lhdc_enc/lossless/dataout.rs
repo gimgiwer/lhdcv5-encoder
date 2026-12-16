@@ -119,9 +119,25 @@ impl<'a> BitWriter<'a> {
     }
 }
 
-/// Packs one compressed lossless channel into `out` (`out.len() == enc_frm_len`),
-/// zero-pads trailing bytes, and applies `encoded_data_encrypt` on `out[0..8]`.
-/// Returns the number of non-padding encoded bytes (`<= out.len()`).
+/// Packs one compressed lossless channel, zero-pads the remainder of `out`, scrambles the first eight bytes, and returns the byte count before trailing padding.
+///
+/// # Caller contract
+///
+/// `out` is the entire negotiated per-channel payload, excluding the outer frame header. Use mode 0 for a block of `L = N` current samples or mode 1 for `L = M + N`, with `M` crossfaded overlap samples followed by the `N` current samples. Write the matching outer header separately.
+///
+/// Use `bps` of 16 or 24, LPC order `P` of 5 through 8, and a shift of 0 through 31. The first `P` taps are signed nine-bit coefficients in oldest-first order. Rice `k_rice` is 0 through 15 for 16-bit input and 0 through 31 for 24-bit input.
+///
+/// Supply at least `P` warmup samples. The first `P` must fit the configured signed PCM depth in mode 0 or the [reduced mode-1 widths](warmup_widths_mode1) in mode 1.
+///
+/// `arith_bytes` must contain the complete Part 1 and Part 2 range stream from [`encode_quotients`](super::arith::encode_quotients) or equivalent, for the `L - P` residuals of the same block length `L` and the same `k_rice`. When `k_rice` is nonzero, `zz` supplies those same `L - P` zigzag residuals; at zero it is ignored. This serializer does not validate the range stream or residual geometry.
+///
+/// # Errors
+///
+/// Mode-1 warmup overflow returns [`LosslessError::WarmupOverflow`] before writing. Insufficient output space returns [`LosslessError::BudgetOverflow`] and may leave an unscrambled partial payload in `out`.
+///
+/// # Panics
+///
+/// Violating the caller contract can panic, for example on an out-of-range order, a short warmup slice, or an unsupported bit width. Other invalid fields may be masked or truncated rather than rejected, producing an invalid or unintended bitstream.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_lossless_channel(
     lpc_mode: u8,
