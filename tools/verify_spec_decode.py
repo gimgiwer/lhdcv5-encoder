@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Pure bit-level LHDC v5 lossless decoder built directly from docs/LOSSLESS_SPEC.md.
 
-Verifies every oracle vector in tools/vectors/manifest.json:
-- Decodes compressed lossless frames bit-exact (max_abs_err == 0).
-- Decodes LLESS_RAW frames bit-exact (max_abs_err == 0).
-- Classifies lossy / hybrid fallback frames cleanly via unscrambled MSB bit 0 == 0.
+Verifies compressed lossless and LLESS_RAW samples against the input PCM.
+A hybrid frame can have one lossless channel and one lossy channel.
 """
 
 from __future__ import annotations
@@ -14,7 +12,7 @@ import json
 import pathlib
 import struct
 import sys
-from typing import Optional, Sequence
+from collections.abc import Sequence
 
 XOR_MASK = (0xFF, 0xE7, 0x7A, 0xB3, 0xDA, 0xE5, 0xCD, 0x73)
 PERM = (
@@ -166,7 +164,7 @@ class RangeDecoder:
 
 def decode_compressed_lossless_channel(
     ch_bytes: bytes, n_samples: int, overlap_len: int, bps: int
-) -> Optional[list[int]]:
+) -> list[int] | None:
     """Decode one compressed lossless channel, or return None if lossy (bit 0 == 0)."""
     br = BitReader(ch_bytes)
     if br.read_bits(1) == 0:
@@ -267,6 +265,7 @@ def verify_manifest(vectors_dir: pathlib.Path) -> int:
     lossless_frames = 0
     raw_frames = 0
     lossy_frames = 0
+    mixed_frames = 0
     failures: list[str] = []
 
     for entry in manifest["vectors"]:
@@ -309,25 +308,27 @@ def verify_manifest(vectors_dir: pathlib.Path) -> int:
                 raw_frames += 1
                 frame_kinds.append("RAW")
             else:
-                b0 = (ch0[0] >> 7) & 1
-                b1 = (ch1[0] >> 7) & 1
-                if not ll_status or (b0 == 0 and b1 == 0):
-                    if b0 != 0 or b1 != 0:
-                        failures.append(f"{mode}/{sig} f{fidx}: lossy vector has lossless flag b=({b0},{b1})")
+                flags = (ch0[0] >> 7, ch1[0] >> 7)
+                n_lossless = sum(flags)
+                if not ll_status or n_lossless == 0:
+                    if n_lossless:
+                        failures.append(f"{mode}/{sig} f{fidx}: lossy vector has lossless flag b={flags}")
                     lossy_frames += 1
                     frame_kinds.append("LOSSY")
-                elif b0 != b1:
-                    failures.append(f"{mode}/{sig} f{fidx}: asymmetric channel flags b=({b0},{b1})")
                 else:
-                    dec0 = decode_compressed_lossless_channel(ch0, n_samples, ov_len, bps)
-                    dec1 = decode_compressed_lossless_channel(ch1, n_samples, ov_len, bps)
-                    assert dec0 is not None and dec1 is not None
-                    ref0, ref1 = read_pcm_frame(pcm_bytes, fidx, n_samples, bps)
-                    err0 = max(abs(a - b) for a, b in zip(dec0, ref0))
-                    err1 = max(abs(a - b) for a, b in zip(dec1, ref1))
-                    vec_max_err = max(vec_max_err, err0, err1)
-                    lossless_frames += 1
-                    frame_kinds.append("LL")
+                    reference = read_pcm_frame(pcm_bytes, fidx, n_samples, bps)
+                    for payload, is_lossless, expected in zip((ch0, ch1), flags, reference):
+                        if is_lossless:
+                            decoded = decode_compressed_lossless_channel(payload, n_samples, ov_len, bps)
+                            assert decoded is not None
+                            err = max(abs(a - b) for a, b in zip(decoded, expected))
+                            vec_max_err = max(vec_max_err, err)
+                    if n_lossless == 2:
+                        lossless_frames += 1
+                        frame_kinds.append("LL")
+                    else:
+                        mixed_frames += 1
+                        frame_kinds.append("MIXED")
 
         if off != len(enc_bytes):
             failures.append(f"{mode}/{sig}: trailing bytes {len(enc_bytes) - off}")
@@ -352,9 +353,10 @@ def verify_manifest(vectors_dir: pathlib.Path) -> int:
             f"kinds={sorted(set(frame_kinds))} max_abs_err={vec_max_err}"
         )
 
+    mixed_summary = f" mixed={mixed_frames}" if mixed_frames else ""
     print(
         f"\nSUMMARY: vectors={len(manifest['vectors'])} total_frames={total_frames} "
-        f"lossless={lossless_frames} raw={raw_frames} lossy={lossy_frames} failures={len(failures)}"
+        f"lossless={lossless_frames} raw={raw_frames} lossy={lossy_frames}{mixed_summary} failures={len(failures)}"
     )
     if failures:
         for msg in failures:

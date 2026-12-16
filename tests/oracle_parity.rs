@@ -1,9 +1,13 @@
 mod common;
 
-use common::ref_decoder::{decode_packet, parse_header, StreamParams};
-use common::signals::frame_ch;
+use common::ref_decoder::{
+    decode_packet, expected_prefix, parse_header, ChannelKind, StreamParams,
+};
+use common::signals::{frame_ch, gen, white_noise};
 use common::vectors::{load_vectors, pack_pcm, vectors_dir};
-use lhdcv5::lhdc_api::{Context, LHDC_FRAME_5MS, LHDC_VERSION_1};
+use lhdcv5::lhdc_api::{
+    Context, LHDC_ENC_INTERVAL_10MS, LHDC_FRAME_5MS, LHDC_QUALITY_HIGH, LHDC_VERSION_1,
+};
 use lhdcv5::lhdc_enc::lhdc_enc_header::{enc_process_header, Header, VERSION_INDEX};
 use lhdcv5::lhdc_enc::lossless::{CompressionEffort, LosslessConfig, LosslessEncoder};
 use std::collections::BTreeSet;
@@ -48,6 +52,135 @@ fn split_frame_sizes(enc_bytes: &[u8], params: &StreamParams) -> Vec<usize> {
 
 fn json_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn verify_with_python(tmp: &TempDir) -> Result<String, String> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/verify_spec_decode.py");
+    let out = Command::new("python3")
+        .arg(script)
+        .arg("--vectors")
+        .arg(&tmp.0)
+        .output()
+        .expect("run verify_spec_decode.py");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        Err(format!(
+            "verify_spec_decode.py failed (rc={:?})\nSTDOUT:\n{stdout}\nSTDERR:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+#[test]
+fn manual_44k1_hybrid_checks_mtu_and_recovers_each_channel() {
+    const N: usize = 240;
+    const M: usize = 96;
+    let tmp = TempDir::new("lhdcv5_44k1_manual");
+    let mut entries = Vec::new();
+    for (bits, mtu, size, fallback_ch) in [
+        (16, 614, 614, 0),
+        (16, 613, 612, 1),
+        (24, 920, 920, 0),
+        (24, 919, 918, 1),
+    ] {
+        let params = StreamParams::new(44100, bits, false);
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(
+            params.sr,
+            bits,
+            LHDC_QUALITY_HIGH,
+            LHDC_FRAME_5MS,
+            mtu,
+            LHDC_ENC_INTERVAL_10MS,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ctx.lossless_status(), 1);
+
+        let noise = white_noise(1, N, bits, 0x4410_881b);
+        // Leave a quiet tail for the first compressed frame's 96-sample prefix.
+        let pcm = gen(3, N, |i, ch| {
+            if i < N - M && ch == fallback_ch {
+                noise[2 * i + ch]
+            } else {
+                ((i * (3 + 2 * ch)) % (29 + 4 * ch)) as i32 - 14 - 2 * ch as i32
+            }
+        });
+        let mut packet = vec![0; mtu as usize];
+        let mut wire = Vec::new();
+        for (f, frame) in pcm.chunks_exact(2 * N).enumerate() {
+            let (mut bytes, mut frames) = (0, 0);
+            ctx.enc_process(&pack_pcm(frame, bits), &mut packet, &mut bytes, &mut frames)
+                .unwrap();
+            assert_eq!((bytes, frames), (size, 1), "{bits} bits, MTU {mtu}");
+            let bytes = &packet[..bytes as usize];
+            let decoded = decode_packet(bytes, 1, &params).unwrap();
+            for (ch, channel) in decoded[0].channels.iter().enumerate() {
+                if f == 0 && ch == fallback_ch {
+                    assert_eq!(channel.kind, ChannelKind::Lossy);
+                    continue;
+                }
+                let expected_mode = u8::from(f == 1 && ch == fallback_ch);
+                let ChannelKind::Lossless { lpc_mode, .. } = channel.kind else {
+                    panic!("{bits} bits, MTU {mtu}, frame {f}, channel {ch}: expected lossless");
+                };
+                assert_eq!(lpc_mode, expected_mode);
+                assert_eq!(channel.pcm.as_deref().unwrap(), frame_ch(&pcm, N, f, ch));
+                if expected_mode == 1 {
+                    let prev = frame_ch(&pcm, N, f - 1, ch);
+                    assert_eq!(
+                        &channel.block.as_deref().unwrap()[..M],
+                        expected_prefix(&prev[N - M..])
+                    );
+                }
+            }
+            wire.extend_from_slice(bytes);
+        }
+
+        let id = format!("{bits}b_mtu{mtu}");
+        std::fs::write(tmp.0.join(format!("{id}.pcm")), pack_pcm(&pcm, bits)).unwrap();
+        std::fs::write(tmp.0.join(format!("{id}.bin")), wire).unwrap();
+        entries.push(format!(
+            r#"{{"mode":"manual_44k1","signal":"{id}","sr":44100,"bits":{bits},"lossless_status":true,"lossless_raw":false,"pcm_file":"{id}.pcm","encoded_file":"{id}.bin","frame_sizes":[{size},{size},{size}]}}"#
+        ));
+    }
+    let manifest = format!(
+        r#"{{"frame_duration_0p1ms":50,"samples_per_frame_per_ch":240,"vectors":[{}]}}"#,
+        entries.join(",")
+    );
+    let manifest_path = tmp.0.join("manifest.json");
+    std::fs::write(&manifest_path, &manifest).unwrap();
+    let stdout = verify_with_python(&tmp).unwrap();
+    assert!(
+        stdout.contains("vectors=4 total_frames=12 lossless=8 raw=0 lossy=0 mixed=4 failures=0"),
+        "{stdout}"
+    );
+
+    // Corrupt just the lossless side of each mixed frame's reference PCM.
+    for (file, offset) in [("16b_mtu614.pcm", 2), ("24b_mtu919.pcm", 0)] {
+        let path = tmp.0.join(file);
+        let mut pcm = std::fs::read(&path).unwrap();
+        pcm[offset] ^= 1;
+        std::fs::write(path, pcm).unwrap();
+    }
+    let path = tmp.0.join("24b_mtu920.bin");
+    let mut wire = std::fs::read(&path).unwrap();
+    wire[0] ^= 1;
+    std::fs::write(path, wire).unwrap();
+    let forbidden = entries[1].replace(r#""lossless_status":true"#, r#""lossless_status":false"#);
+    std::fs::write(&manifest_path, manifest.replace(&entries[1], &forbidden)).unwrap();
+    let errors = verify_with_python(&tmp).unwrap_err();
+    for failure in [
+        "manual_44k1/16b_mtu614: non-zero max_abs_err=1",
+        "manual_44k1/24b_mtu919: non-zero max_abs_err=1",
+        "manual_44k1/24b_mtu920 f0: hdr_len=2+2*458 != 920",
+        "manual_44k1/16b_mtu613 f0: lossy vector has lossless flag",
+    ] {
+        assert!(errors.contains(failure), "{errors}");
+    }
 }
 
 #[test]
@@ -222,23 +355,7 @@ fn rust_encoder_parity_verified_by_python_spec_decoder() {
         "Rust encoder produced fewer lossless frames ({rust_ll_frames}) than oracle ({oracle_ll_frames})"
     );
 
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tools")
-        .join("verify_spec_decode.py");
-    let out = Command::new("python3")
-        .arg(&script)
-        .arg("--vectors")
-        .arg(&tmp.0)
-        .output()
-        .expect("run verify_spec_decode.py");
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "verify_spec_decode.py failed (rc={:?})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
-        out.status.code()
-    );
+    let stdout = verify_with_python(&tmp).unwrap();
     assert!(
         stdout.contains("SUMMARY: vectors=36 total_frames=288") && stdout.contains("failures=0"),
         "unexpected summary in verify_spec_decode.py output:\n{stdout}"
