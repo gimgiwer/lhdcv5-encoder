@@ -1998,19 +1998,24 @@ fn measure_lossy_music() {
         Ok("48000") | Err(std::env::VarError::NotPresent) => 48000,
         _ => panic!("LHDC_TEST_RATE must be 44100 or 48000"),
     };
+    let bits = match std::env::var("LHDC_TEST_BITS").as_deref() {
+        Ok("16") => 16,
+        Ok("24") | Err(std::env::VarError::NotPresent) => 24,
+        _ => panic!("LHDC_TEST_BITS must be 16 or 24"),
+    };
     let raw = std::fs::read(std::env::var_os("LHDC_TEST_PCM").unwrap()).unwrap();
     let export = std::env::var_os("LHDC_QUALITY_DIR").map(std::path::PathBuf::from);
     assert_eq!(raw.len() % 6, 0, "incomplete stereo sample");
     let pcm: Vec<_> = raw
         .chunks_exact(3)
-        .map(|s| i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8)
+        .map(|s| i32::from_le_bytes([0, s[0], s[1], s[2]]) >> (32 - bits))
         .collect();
     let n = 240;
     let frames = pcm.len() / (2 * n);
     assert!(frames >= 3);
     let params = StreamParams {
         sr,
-        bps: 24,
+        bps: bits,
         interval: 50,
         raw_mode: false,
         lossless_enable: false,
@@ -2022,14 +2027,14 @@ fn measure_lossy_music() {
     let side: Vec<_> = left.iter().zip(&right).map(|(l, r)| l - r).collect();
     println!("kbps,encoded_bps,snr_db,bark_snr_db,nmr_db,side_snr_db");
     for kbps in [160, 256, 320, 400, 500, 600, 700, 800, 900, 1000] {
-        let packets = encode_lossy_rust(sr, 24, kbps * 1000, &pcm, frames, n);
+        let packets = encode_lossy_rust(sr, bits, kbps * 1000, &pcm, frames, n);
         let bytes: usize = packets.iter().map(Vec::len).sum();
         let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
         let [l, r] = LossyStreamDecoder::new(params, RefineMode::Standard)
             .decode_frames(&refs)
             .unwrap();
         assert_eq!((l.len(), r.len()), (samples, samples));
-        let m = compute_quality_metrics(&left, &right, &l, &r, sr, 24, n);
+        let m = compute_quality_metrics(&left, &right, &l, &r, sr, bits, n);
         let decoded_side: Vec<_> = l.iter().zip(&r).map(|(l, r)| l - r).collect();
         let side_snr = global_snr_db(&side, &decoded_side);
         if let Some(dir) = &export {
@@ -2038,8 +2043,10 @@ fn measure_lossy_music() {
             let mut out = std::io::BufWriter::new(file);
             for (&left, &right) in l.iter().zip(&r) {
                 for sample in [left, right] {
-                    out.write_all(&sample.clamp(-8388608, 8388607).to_le_bytes()[..3])
-                        .unwrap();
+                    // Preserve the scoring tool's S24 container at either codec depth.
+                    let limit = 1 << (bits - 1);
+                    let packed = sample.clamp(-limit, limit - 1) << (24 - bits);
+                    out.write_all(&packed.to_le_bytes()[..3]).unwrap();
                 }
             }
             out.flush().unwrap();

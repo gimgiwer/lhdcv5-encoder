@@ -176,6 +176,15 @@ def external_scores(
     return [str(mos), str(odg)]
 
 
+def truncate_to_s16(master_path: Path, destination: Path) -> None:
+    """Truncate packed S24 to S16 while preserving its three-byte samples."""
+    with master_path.open("rb") as master, destination.open("wb") as quantized:
+        while chunk := master.read(192 * 1024):
+            pcm = bytearray(chunk)
+            pcm[::3] = bytes(len(pcm) // 3)
+            quantized.write(pcm)
+
+
 def measure(
     clip: Path,
     folder: Path,
@@ -184,6 +193,8 @@ def measure(
     peaq: str,
     rate: int,
     compare_opus: bool = False,
+    *,
+    bits: int = 24,
 ) -> list[list[str]]:
     length = clip.stat().st_size
     if length % 6 or length < rate * 6:
@@ -191,10 +202,16 @@ def measure(
             f"Expected at least one second of complete stereo samples in {clip}"
         )
     samples = length // 1440 * 240 - 96
+    source = clip
+    if bits == 16:
+        # Keep the S24 container; truncate exactly as the Rust input path does.
+        source = folder / "reference-s16-in-s24.s24le"
+        truncate_to_s16(clip, source)
     env = dict(
         os.environ,
         LHDC_TEST_RATE=str(rate),
-        LHDC_TEST_PCM=str(clip.resolve()),
+        LHDC_TEST_PCM=str(source.resolve()),
+        LHDC_TEST_BITS=str(bits),
         LHDC_QUALITY_DIR=str(folder),
     )
     run = subprocess.run(
@@ -218,8 +235,8 @@ def measure(
         stdout=subprocess.PIPE,
         timeout=180 + length // 24000,
     )
-    mono = wav(clip, folder, "reference", 1, samples, rate)
-    stereo = wav(clip, folder, "reference", 2, samples, rate)
+    mono = wav(source, folder, "reference", 1, samples, rate)
+    stereo = wav(source, folder, "reference", 2, samples, rate)
     rows = []
     for line in run.stdout.splitlines():
         if not re.match(r"^\d+,", line):
@@ -237,7 +254,9 @@ def measure(
         opus = []
         if compare_opus:
             if (target_bps := int(row[1])) <= OPUS_MAX_BPS:
-                decoded, actual_bps = opus_reference(clip, folder, target_bps, samples)
+                decoded, actual_bps = opus_reference(
+                    source, folder, target_bps, samples
+                )
                 opus = [
                     str(actual_bps),
                     *external_scores(
@@ -275,6 +294,13 @@ def main() -> None:
         action="store_true",
         help="compare 5 ms Opus CBR up to 512 kbps at 48 kHz",
     )
+    parser.add_argument(
+        "--bits",
+        type=int,
+        choices=(16, 24),
+        default=24,
+        help="PCM depth measured from a packed S24 master",
+    )
     args = parser.parse_args()
     if args.opus and args.sample_rate != 48000:
         parser.error("--opus requires 48 kHz PCM to avoid an unequal resampling step")
@@ -308,6 +334,7 @@ def main() -> None:
                     args.peaq,
                     args.sample_rate,
                     args.opus,
+                    bits=args.bits,
                 )
             )
             sys.stdout.flush()

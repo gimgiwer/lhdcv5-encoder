@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from measure_music import main, opus_reference
+from measure_music import main, opus_reference, truncate_to_s16
 
 
 def has_libopus() -> bool:
@@ -30,6 +30,22 @@ class MeasureMusicTest(unittest.TestCase):
         ):
             main()
         self.assertIs(measure.call_args.args[-1], True)
+
+    def test_s16_reference_preserves_signed_samples_across_chunks(self):
+        samples = [-8_388_608, -257, -256, -1, 0, 1, 255, 256, 8_388_607] * 8000
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            source, output = folder / "in", folder / "out"
+            source.write_bytes(
+                b"".join(x.to_bytes(3, "little", signed=True) for x in samples)
+            )
+            truncate_to_s16(source, output)
+            self.assertEqual(
+                output.read_bytes(),
+                b"".join(
+                    ((x >> 8) * 256).to_bytes(3, "little", signed=True) for x in samples
+                ),
+            )
 
     @unittest.skipUnless(has_libopus(), "FFmpeg with libopus and ffprobe required")
     def test_opus_rate_and_delay_with_incomplete_final_frame(self):
