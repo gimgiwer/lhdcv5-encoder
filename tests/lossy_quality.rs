@@ -1036,7 +1036,7 @@ fn capture_baseline_lossy_quality_table() {
                     );
                 }
                 if sig_name == "quiet_24bit_detail" {
-                    let bpb = (expected_lossy_ch_bytes(sr, kbps) as f64) * 8.0 / (n as f64);
+                    let bpb = (expected_lossy_ch_bytes(sr, bitrate_bps) as f64) * 8.0 / (n as f64);
                     let g_slack = if bpb < 3.8
                         && m.bark_seg_snr_db >= base_seg + 1.5
                         && m.nmr_db <= base_nmr - 1.5
