@@ -15,13 +15,26 @@
 use crate::bits::output::BitOutputter;
 use thiserror::Error;
 
-// Both LHDC symbol streams use three outcomes. Preserve the decoder's
-// integer division before scaling the cumulative counts to 15 bits.
-static WEIGHTS: [u32; 257] = {
-    let mut table = [0; 257];
+#[derive(Clone, Copy)]
+struct Normalization {
+    weight: u32,
+    endpoint: u32,
+}
+
+// Table entries retain the decoder's integer division before 15-bit scaling.
+static NORMALIZATIONS: [Normalization; 257] = {
+    let zero = Normalization {
+        weight: 0,
+        endpoint: 0,
+    };
+    let mut table = [zero; 257];
     let mut i = 1;
     while i < table.len() {
-        table[i] = (1 << 31) / i as u32;
+        let weight = (1 << 31) / i as u32;
+        table[i] = Normalization {
+            weight,
+            endpoint: (i as u32 * weight) >> 16,
+        };
         i += 1;
     }
     table
@@ -36,16 +49,9 @@ struct SymbolModel {
 
 impl SymbolModel {
     #[inline(never)]
-    fn refresh(&mut self) {
-        let [a, b, c] = self.input;
-        let sum = a + b + c;
-        let weight = WEIGHTS[sum as usize];
-        self.cdf = [
-            0,
-            (a * weight) >> 16,
-            ((a + b) * weight) >> 16,
-            (sum * weight) >> 16,
-        ];
+    fn refresh(&mut self, Normalization { weight, endpoint }: Normalization) {
+        let [a, b, _] = self.input;
+        self.cdf = [0, (a * weight) >> 16, ((a + b) * weight) >> 16, endpoint];
         self.thresholds = self.input.map(|n| n + (n >> 5));
     }
 }
@@ -140,16 +146,18 @@ impl<'a> Encoder<'a> {
         counts: &[u32; 3],
         window: i32,
     ) -> Result<()> {
+        let initial_count = counts.iter().copied().map(u64::from).sum::<u64>();
         if !(1..=128).contains(&window)
             || counts.contains(&0)
-            || counts.iter().copied().map(u64::from).sum::<u64>() + window as u64
-                >= WEIGHTS.len() as u64
+            || initial_count + window as u64 >= NORMALIZATIONS.len() as u64
         {
             return Err(Error::InvalidModel);
         }
         let window = window as usize;
+        let initial_count = initial_count as usize;
+        let full_window = NORMALIZATIONS[initial_count + window];
         self.base.arith.input = *counts;
-        self.base.arith.refresh();
+        self.base.arith.refresh(NORMALIZATIONS[initial_count]);
         let mut range = self.base.valid_bits;
         let mut count = 0;
         for (pos, &symbol) in symbols.iter().enumerate() {
@@ -181,7 +189,13 @@ impl<'a> Encoder<'a> {
             }
             model.input[i] += 1;
             if model.input[i] >= model.thresholds[i] {
-                model.refresh();
+                // After the window fills, evicting and adding preserves the total.
+                let norm = if pos >= window {
+                    full_window
+                } else {
+                    NORMALIZATIONS[initial_count + pos + 1]
+                };
+                model.refresh(norm);
             }
         }
         self.base.valid_bits = range;
@@ -210,6 +224,69 @@ impl<'a> Encoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalization_tracks_every_window_fill_boundary() {
+        fn refresh(counts: [u32; 3]) -> ([u32; 4], [u32; 3]) {
+            let [a, b, c] = counts;
+            let total = a + b + c;
+            let inv = (1_u32 << 31) / total;
+            (
+                [
+                    0,
+                    (a * inv) >> 16,
+                    ((a + b) * inv) >> 16,
+                    (total * inv) >> 16,
+                ],
+                counts.map(|n| n + (n >> 5)),
+            )
+        }
+
+        for window in 1..=128 {
+            for initial in [[1, 1, 1], [11, 5, 7], [254 - window as u32, 1, 1]] {
+                for repeated in [false, true] {
+                    let symbols: Vec<u8> = (0..259)
+                        .map(|i| {
+                            if repeated {
+                                (i / 33 % 3) as u8
+                            } else {
+                                (i % 3) as u8
+                            }
+                        })
+                        .collect();
+                    for len in [0, window - 1, window, window + 1, 259] {
+                        let input = &symbols[..len];
+                        let mut counts = initial;
+                        let mut model = refresh(counts);
+                        for (pos, &symbol) in input.iter().enumerate() {
+                            if pos >= window {
+                                counts[usize::from(input[pos - window])] -= 1;
+                            }
+                            let i = usize::from(symbol);
+                            counts[i] += 1;
+                            if counts[i] >= model.1[i] {
+                                model = refresh(counts);
+                            }
+                        }
+                        let mut a = EncoderBase::default();
+                        let mut b = EncoderBase::default();
+                        let mut out = [0; 512];
+                        Encoder::new(&mut a, &mut out)
+                            .encode_symbols(input, &initial, window as i32)
+                            .unwrap();
+                        Encoder::new(&mut b, &mut [])
+                            .count_symbols(input, &initial, window as i32)
+                            .unwrap();
+                        for result in [&a, &b] {
+                            assert_eq!(result.arith.input, counts);
+                            assert_eq!((result.arith.cdf, result.arith.thresholds), model);
+                        }
+                        assert_eq!((a.valid_bits, a.write_head), (b.valid_bits, b.write_head));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn probability_model_matches_a_sliding_histogram() {
@@ -350,6 +427,17 @@ mod tests {
             }
             let written = writer.clear(&mut BitOutputter::new(&mut words)).unwrap();
             assert_eq!(probe.counted_bytes(), written as usize);
+
+            let mut short_base = EncoderBase::default();
+            let mut short_bytes = [0xA5; 4096];
+            let short_len = written as usize - 1;
+            let mut short = Encoder::new(&mut short_base, &mut short_bytes[..short_len]);
+            let result = short
+                .encode_symbols(first, &[40, 8, 1], 32)
+                .and_then(|()| short.encode_symbols(second, &[1, 3, 12], 64))
+                .and_then(|()| short.clear(&mut BitOutputter::new(&mut words)));
+            assert!(matches!(result, Err(Error::OutBufOverflow)));
+            assert_eq!(short_bytes[short_len], 0xA5);
         }
     }
 }
