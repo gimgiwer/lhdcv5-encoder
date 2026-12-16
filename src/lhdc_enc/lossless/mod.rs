@@ -138,6 +138,10 @@ impl LosslessWorkspace {
             &mut self.ov_wa[..overlap_samples],
             &mut self.ov_wb[..overlap_samples],
         );
+        self.clear_history();
+    }
+
+    fn clear_history(&mut self) {
         for hist in &mut self.overlap_hist {
             hist.fill(0);
         }
@@ -167,11 +171,19 @@ impl LosslessEncoder {
 
     pub fn reset(&mut self, config: LosslessConfig) -> Result<(), LosslessError> {
         let (frame_samples, overlap_samples) = config.validate()?;
+        // The immutable analysis windows depend only on block geometry and precision.
+        let reuse_tables = self.frame_samples == frame_samples
+            && self.overlap_samples == overlap_samples
+            && self.config.bits_per_sample == config.bits_per_sample;
         self.config = config;
         self.frame_samples = frame_samples;
         self.overlap_samples = overlap_samples;
-        self.ws
-            .prepare_tables(frame_samples, overlap_samples, config.bits_per_sample);
+        if reuse_tables {
+            self.ws.clear_history();
+        } else {
+            self.ws
+                .prepare_tables(frame_samples, overlap_samples, config.bits_per_sample);
+        }
         Ok(())
     }
 
@@ -945,6 +957,120 @@ mod tests {
         } else {
             x
         })
+    }
+
+    #[test]
+    fn reset_keeps_exact_tables_and_clears_history_for_all_geometry_pairs() {
+        fn same_bits32(a: &[f32], b: &[f32]) {
+            assert!(a.iter().zip(b).all(|(&x, &y)| x.to_bits() == y.to_bits()));
+        }
+        fn same_bits64(a: &[f64], b: &[f64]) {
+            assert!(a.iter().zip(b).all(|(&x, &y)| x.to_bits() == y.to_bits()));
+        }
+        fn same_active_tables(a: &LosslessEncoder, b: &LosslessEncoder) {
+            assert_eq!(a.frame_samples, b.frame_samples);
+            assert_eq!(a.overlap_samples, b.overlap_samples);
+            assert_eq!(a.config.bits_per_sample, b.config.bits_per_sample);
+            let m = a.overlap_samples;
+            let h0 = taper_half(a.frame_samples);
+            let h1 = taper_half(a.frame_samples + m);
+            same_bits64(&a.ws.ov_wa[..m], &b.ws.ov_wa[..m]);
+            same_bits64(&a.ws.ov_wb[..m], &b.ws.ov_wb[..m]);
+            if a.config.bits_per_sample == 24 {
+                same_bits64(&a.ws.taper_mode0_f64[..h0], &b.ws.taper_mode0_f64[..h0]);
+                same_bits64(&a.ws.taper_mode1_f64[..h1], &b.ws.taper_mode1_f64[..h1]);
+            } else {
+                same_bits32(&a.ws.taper_mode0_f32[..h0], &b.ws.taper_mode0_f32[..h0]);
+                same_bits32(&a.ws.taper_mode1_f32[..h1], &b.ws.taper_mode1_f32[..h1]);
+            }
+        }
+
+        let configs: Vec<_> = [
+            (44100, 16),
+            (44100, 24),
+            (48000, 16),
+            (48000, 24),
+            (96000, 24),
+        ]
+        .into_iter()
+        .flat_map(|(sample_rate, bits_per_sample)| {
+            [25, 50, 75, 100]
+                .into_iter()
+                .map(move |interval| LosslessConfig {
+                    sample_rate,
+                    bits_per_sample,
+                    interval,
+                    effort: CompressionEffort::Standard,
+                })
+        })
+        .collect();
+        assert_eq!(configs.len(), 20);
+        for &old in &configs {
+            let old_fresh = LosslessEncoder::new(old).unwrap();
+            for (i, &next) in configs.iter().enumerate() {
+                let mut next = next;
+                if i % 2 != 0 {
+                    next.effort = CompressionEffort::High;
+                }
+                let mut reused = LosslessEncoder::new(old).unwrap();
+                reused.set_effort(if next.effort == CompressionEffort::High {
+                    CompressionEffort::Standard
+                } else {
+                    CompressionEffort::High
+                });
+                let current = reused.config;
+                for (ch, sample) in [(0, 17), (1, -21)] {
+                    reused
+                        .record_lossy_fallback(ch, &vec![sample; reused.frame_samples])
+                        .unwrap();
+                    // Also dirty the inactive suffix of the preallocated history.
+                    reused.ws.overlap_hist[ch].fill(sample);
+                }
+                for invalid in [
+                    LosslessConfig {
+                        sample_rate: 192000,
+                        ..next
+                    },
+                    LosslessConfig {
+                        bits_per_sample: 20,
+                        ..next
+                    },
+                    LosslessConfig {
+                        sample_rate: 96000,
+                        bits_per_sample: 16,
+                        ..next
+                    },
+                    LosslessConfig {
+                        interval: 49,
+                        ..next
+                    },
+                ] {
+                    assert_eq!(
+                        reused.reset(invalid),
+                        Err(LosslessError::InvalidConfig {
+                            sr: invalid.sample_rate,
+                            bps: invalid.bits_per_sample,
+                            interval: invalid.interval,
+                        })
+                    );
+                    assert_eq!(reused.config, current);
+                    assert_eq!(reused.ws.ch_prev_was_lossless, [false; 2]);
+                    assert!(reused.ws.overlap_hist[0].iter().all(|&x| x == 17));
+                    assert!(reused.ws.overlap_hist[1].iter().all(|&x| x == -21));
+                    same_active_tables(&reused, &old_fresh);
+                }
+                reused.reset(next).unwrap();
+                assert_eq!(reused.config, next);
+                assert_eq!(reused.ws.ch_prev_was_lossless, [true; 2]);
+                assert!(reused
+                    .ws
+                    .overlap_hist
+                    .iter()
+                    .all(|h| h.iter().all(|&x| x == 0)));
+                let fresh = LosslessEncoder::new(next).unwrap();
+                same_active_tables(&reused, &fresh);
+            }
+        }
     }
 
     #[test]

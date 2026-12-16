@@ -1042,6 +1042,111 @@ fn context_reinit_resets_overlap_and_mono_lossy_to_lossless_records_ch0() {
     }
 }
 
+#[test]
+fn reset_matching_geometry_preserves_exact_packets_and_fresh_history() {
+    use common::ref_decoder::{decode_lossless_channel, decode_raw_channel, unscramble};
+
+    let config = |(sample_rate, bits_per_sample, interval)| LosslessConfig {
+        sample_rate,
+        bits_per_sample,
+        interval,
+        effort: CompressionEffort::Standard,
+    };
+    for (old, next) in [
+        ((44100, 16, 50), (48000, 16, 50)),
+        ((48000, 16, 50), (44100, 16, 50)),
+        ((48000, 24, 50), (96000, 24, 25)),
+        ((96000, 24, 25), (48000, 24, 50)),
+        ((48000, 24, 100), (96000, 24, 50)),
+        ((48000, 16, 50), (48000, 24, 50)),
+        ((48000, 24, 50), (48000, 16, 50)),
+        ((96000, 24, 50), (96000, 24, 50)),
+    ] {
+        let next = config(next);
+        let mut reused = LosslessEncoder::new(config(old)).unwrap();
+        for ch in 0..2 {
+            let dirty = vec![900 - 1400 * ch as i32; reused.frame_samples()];
+            reused.record_lossy_fallback(ch, &dirty).unwrap();
+        }
+        reused.reset(next).unwrap();
+        let mut fresh = LosslessEncoder::new(next).unwrap();
+        let p = StreamParams {
+            sr: next.sample_rate,
+            bps: u32::from(next.bits_per_sample),
+            interval: u32::from(next.interval),
+            raw_mode: false,
+            lossless_enable: true,
+        };
+        let (n, m) = (p.n(), p.m());
+        let encode_exact = |a: &mut LosslessEncoder,
+                            b: &mut LosslessEncoder,
+                            lane: usize,
+                            input: &[i32],
+                            prefix: Option<&[i32]>| {
+            let mut out_a = [0x5a; 1030];
+            let mut out_b = out_a;
+            let used_a = a.encode_channel(lane, input, &mut out_a[3..1027]).unwrap();
+            let used_b = b.encode_channel(lane, input, &mut out_b[3..1027]).unwrap();
+            assert_eq!(used_a, used_b);
+            assert_eq!(out_a, out_b);
+            assert_eq!(&out_a[..3], &[0x5a; 3]);
+            assert_eq!(&out_a[1027..], &[0x5a; 3]);
+            let decoded = decode_lossless_channel(&unscramble(&out_a[3..1027]), &p)
+                .unwrap()
+                .unwrap();
+            let mode = u8::from(prefix.is_some());
+            assert!(
+                matches!(decoded.kind, ChannelKind::Lossless { lpc_mode, .. } if lpc_mode == mode)
+            );
+            assert_eq!(decoded.pcm.as_deref(), Some(input));
+            if let Some(prefix) = prefix {
+                let decoded = decoded.block.unwrap();
+                assert_eq!(decoded.len(), n + m);
+                assert_eq!(&decoded[..m], prefix);
+            }
+        };
+        for lane in 0..2 {
+            let x: Vec<_> = (0..n).map(|i| ((i * 3 + lane) % 17) as i32 - 7).collect();
+            let predecessor: Vec<_> = (0..n).map(|i| ((i * 5 + lane) % 11) as i32 - 4).collect();
+            encode_exact(&mut reused, &mut fresh, lane, &x, None);
+            if lane == 0 {
+                reused.record_lossy_fallback(lane, &predecessor).unwrap();
+                fresh.record_lossy_fallback(lane, &predecessor).unwrap();
+            } else {
+                let mut raw = vec![0; p.raw_ch_bytes()];
+                let mut other = raw.clone();
+                assert_eq!(
+                    reused.encode_raw_channel(lane, &predecessor, &mut raw),
+                    Ok(raw.len())
+                );
+                assert_eq!(
+                    fresh.encode_raw_channel(lane, &predecessor, &mut other),
+                    Ok(other.len())
+                );
+                assert_eq!(raw, other);
+                assert_eq!(
+                    decode_raw_channel(&unscramble(&raw), &p).unwrap(),
+                    predecessor
+                );
+            }
+            let prefix = expected_prefix(&predecessor[n - m..]);
+            assert!(prefix.iter().any(|&v| v != 0));
+            encode_exact(&mut reused, &mut fresh, lane, &x, Some(&prefix));
+            encode_exact(&mut reused, &mut fresh, lane, &x, None);
+
+            let mut a = [0x5a; 10];
+            let mut b = a;
+            let error = Err(LosslessError::BudgetOverflow { budget_bytes: 8 });
+            assert_eq!(reused.encode_channel(lane, &x, &mut a[1..9]), error);
+            assert_eq!(fresh.encode_channel(lane, &x, &mut b[1..9]), error);
+            assert_eq!(a, [0x5a; 10]);
+            assert_eq!(a, b);
+            assert!(!reused.is_channel_prev_lossless(lane));
+            assert!(!fresh.is_channel_prev_lossless(lane));
+        }
+    }
+}
+
 fn packet_context(index: u32, mtu: u32, lossless: bool) -> Context {
     let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
     ctx.init_encoder_ex(
