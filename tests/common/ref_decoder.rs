@@ -499,7 +499,9 @@ pub fn expected_prefix(hist: &[i32]) -> Vec<i32> {
     let s: Vec<f64> = (0..m)
         .map(|i| {
             let t = std::f64::consts::FRAC_PI_2 * (i as f64 + 0.5) / m as f64;
-            (std::f64::consts::FRAC_PI_2 * t.sin().powi(2)).sin()
+            let inner = t.sin();
+            // The product's f64 association matters at a half-sample boundary.
+            (std::f64::consts::FRAC_PI_2 * inner * inner).sin()
         })
         .collect();
     (0..m)

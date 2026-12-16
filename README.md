@@ -193,6 +193,8 @@ LHDC_TEST_PCM=/path/to/audio.s24le cargo test --release --test lossless_roundtri
 
 The CSV rows count frames with two, one or zero lossless channels. The reference decoder checks every sample in every lossless channel against its input. Only frames with two lossless channels preserve the full stereo signal. The reported bitrate includes LHDC headers and excludes Bluetooth transport overhead.
 
+Set `LHDC_HYBRID_DIAGNOSTICS=1` to add one numeric summary on stderr per depth and MTU, without changing the CSV. It reports actual packet and channel sizes, discarded partial-input bytes, emitted mode-0/mode-1/lossy lane counts, and verified mode-1 prefix samples. Prefix checks use the same lane's previous lossy frame's source PCM. RAW is disabled in this test. The summary does not identify why a lane fell back to lossy, and no PCM or packets are saved.
+
 ### Verification scope and hardware status
 
 - **Lossy (verified offline and on hardware)**: Decoded cleanly with zero errors across 141 combinations (`44.1/48/96 kHz`, `16/24-bit`, `160–1000 kbps` + ABR) via `WillyBilly06/LHDC-V5-Decoder`, verified under Cortex-M33 Unicorn emulation against Savitech's firmware decoder `ovl[8]` (`BES-LHDC-5.2.0_231221_115112`, including `LHDCAUTH`), and previously tested live over A2DP on `realme Buds Air 8 Pro` (`S24LE 2ch 48000 Hz`, `pw-top ERR = 0`).

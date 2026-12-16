@@ -1,7 +1,7 @@
 mod common;
 
 use common::ref_decoder::{
-    decode_frame, decode_packet, expected_prefix, ChannelKind, StreamParams,
+    decode_frame, decode_packet, expected_prefix, ChannelKind, DecodedFrame, StreamParams,
 };
 use common::signals::{dc, frame_ch, impulse, silence, sine_mono, sine_stereo, white_noise};
 use common::vectors::pack_pcm;
@@ -2401,6 +2401,236 @@ fn queue_auto_never_drops_below_the_negotiated_minimum() {
     assert_eq!(ctx.last_bitrate(), 320);
 }
 
+/// Optional observations of this fixed 48 kHz, stereo, RAW-disabled run only.
+#[derive(Default)]
+struct HybridMusicDiagnostics {
+    previous_tail: Option<[[i32; 96]; 2]>,
+    previous_lossy: [bool; 2],
+    lanes: [u64; 3],    // mode 0, mode 1, lossy
+    packet: [usize; 2], // min, max
+    width: [usize; 2],
+}
+
+impl HybridMusicDiagnostics {
+    fn observe(
+        &mut self,
+        frame: &DecodedFrame,
+        packet_bytes: usize,
+        samples: &[i32],
+    ) -> Result<(), (usize, &'static str)> {
+        let mut lanes = [0; 3];
+        let mut lossy = [false; 2];
+        for (lane, channel) in frame.channels.iter().enumerate() {
+            match channel.kind {
+                ChannelKind::Lossless { lpc_mode: 0, .. } => lanes[0] += 1,
+                ChannelKind::Lossless { lpc_mode: 1, .. } => {
+                    let Some(tail) = self
+                        .previous_tail
+                        .as_ref()
+                        .filter(|_| self.previous_lossy[lane])
+                    else {
+                        return Err((lane, "mode 1 without a preceding lossy lane"));
+                    };
+                    let expected = expected_prefix(&tail[lane]);
+                    if !channel
+                        .block
+                        .as_ref()
+                        .is_some_and(|block| block.len() == 240 + 96 && block[..96] == expected)
+                    {
+                        return Err((lane, "mode 1 source prefix mismatch"));
+                    }
+                    lanes[1] += 1;
+                }
+                ChannelKind::Lossy => {
+                    lossy[lane] = true;
+                    lanes[2] += 1;
+                }
+                _ => return Err((lane, "unexpected channel kind in RAW-disabled run")),
+            }
+        }
+        if self.previous_tail.is_none() {
+            self.packet = [packet_bytes; 2];
+            self.width = [frame.ch_len; 2];
+        } else {
+            self.packet = [
+                self.packet[0].min(packet_bytes),
+                self.packet[1].max(packet_bytes),
+            ];
+            self.width = [
+                self.width[0].min(frame.ch_len),
+                self.width[1].max(frame.ch_len),
+            ];
+        }
+        for (total, observed) in self.lanes.iter_mut().zip(lanes) {
+            *total += observed;
+        }
+        self.previous_lossy = lossy;
+        self.previous_tail = Some(std::array::from_fn(|lane| {
+            std::array::from_fn(|i| samples[2 * (240 - 96 + i) + lane])
+        }));
+        Ok(())
+    }
+
+    fn summary(
+        &self,
+        bits: u32,
+        mtu: u32,
+        frames: u64,
+        packet_bytes: u64,
+        src_tail_bytes: usize,
+    ) -> String {
+        assert_eq!(self.lanes.iter().sum::<u64>(), 2 * frames);
+        format!(
+            "# lhdc_hybrid_diag_v1 bits={bits} mtu={mtu} frames={frames} packet_min={} packet_max={} \
+             packet_bytes={packet_bytes} ch_width_min={} ch_width_max={} src_tail_bytes={src_tail_bytes} \
+             mode0_lanes={} mode1_lanes={} lossy_lanes={} raw_enabled=0 raw_lanes=0 mode1_prefix_samples={}",
+            self.packet[0], self.packet[1], self.width[0], self.width[1],
+            self.lanes[0], self.lanes[1], self.lanes[2], self.lanes[1] * 96,
+        )
+    }
+}
+
+#[test]
+fn reference_mode1_prefix_matches_s24_near_a_rounding_boundary() {
+    use common::ref_decoder::{decode_lossless_channel, unscramble};
+
+    let params = StreamParams::new(48000, 24, false);
+    let mut enc = LosslessEncoder::new(LosslessConfig {
+        sample_rate: 48000,
+        bits_per_sample: 24,
+        interval: 50,
+        effort: CompressionEffort::Standard,
+    })
+    .unwrap();
+    let mut previous = [0; 240];
+    previous[144 + 35] = 534_242;
+    previous[144 + 60] = -220_704;
+    enc.record_lossy_fallback(0, &previous).unwrap();
+    let mut channel = [0; 656];
+    enc.encode_channel(0, &[0; 240], &mut channel).unwrap();
+    let decoded = decode_lossless_channel(&unscramble(&channel), &params)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        decoded.kind,
+        ChannelKind::Lossless { lpc_mode: 1, .. }
+    ));
+    let prefix = expected_prefix(&previous[144..]);
+    let block = decoded.block.unwrap();
+    // At index 60, the previous square-first oracle rounded to a different
+    // integer on x86_64. Compare to the wire, not a platform-specific tie.
+    assert_eq!(block[60], prefix[60]);
+    assert_eq!(&block[..96], &prefix);
+    assert_eq!(&block[96..], &[0; 240]);
+}
+
+#[test]
+fn hybrid_music_diagnostics_check_same_lane_source_prefix() {
+    use lhdcv5::lhdc_api::{LHDC_ENC_INTERVAL_10MS, LHDC_QUALITY_LOW};
+
+    let shape = [0, 32, 48, 64, 48, 32, 0, -32, -48, -64, -48, -32];
+    for (bits, impulse, amp, width, late) in [
+        (16, 25_000, 1, 437, -588),
+        (24, 6_400_000, 4, 656, -150_584),
+    ] {
+        let n = 240;
+        let mtu = 2 + 2 * width;
+        let params = StreamParams::new(48000, bits, false);
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder(
+            48000,
+            bits,
+            LHDC_QUALITY_LOW,
+            LHDC_FRAME_5MS,
+            350,
+            LHDC_ENC_INTERVAL_10MS,
+        )
+        .unwrap();
+        let encode = |ctx: &mut Context, samples: &[i32]| {
+            let mut out = vec![0; mtu as usize];
+            let (mut bytes, mut n) = (0, 0);
+            ctx.enc_process(&pack_pcm(samples, bits), &mut out, &mut bytes, &mut n)
+                .unwrap();
+            assert_eq!(n, 1);
+            let frame = decode_packet(&out[..bytes as usize], 1, &params)
+                .unwrap()
+                .remove(0);
+            (frame, bytes as usize)
+        };
+
+        // Left has an early, mandatory warmup overflow; right has a legal
+        // shorter predictor and an exact nonzero mode-1 overlap.
+        let mut previous = vec![0; 2 * n];
+        previous[2 * (n - 1 - 2)] = impulse;
+        previous[2 * (n - 1 - 7) + 1] = impulse;
+        let (old, old_bytes) = encode(&mut ctx, &previous);
+        assert!(old.all_lossy());
+        ctx.set_current_mtu(mtu).unwrap();
+        ctx.set_lossless_enable(true).unwrap();
+        ctx.set_bitrate_bps(3200 * width).unwrap();
+
+        let next: Vec<_> = (0..n)
+            .flat_map(|i| [0, amp * shape[i % shape.len()]])
+            .collect();
+        let (mixed, mixed_bytes) = encode(&mut ctx, &next);
+        assert_eq!(mixed.ch_len, width as usize);
+        assert_eq!(mixed.channels[0].kind, ChannelKind::Lossy);
+        let right = &mixed.channels[1];
+        assert!(matches!(
+            right.kind,
+            ChannelKind::Lossless { lpc_mode: 1, .. }
+        ));
+        assert_eq!(right.block.as_ref().unwrap()[7], late);
+        assert_eq!(
+            right.pcm.as_deref(),
+            Some(frame_ch(&next, n, 0, 1).as_slice())
+        );
+
+        let mut wrong = HybridMusicDiagnostics::default();
+        assert_eq!(
+            wrong.observe(&mixed, mixed_bytes, &next),
+            Err((1, "mode 1 without a preceding lossy lane"))
+        );
+        let mut swapped = previous.clone();
+        for pair in swapped.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        wrong.observe(&old, old_bytes, &swapped).unwrap();
+        assert_eq!(
+            wrong.observe(&mixed, mixed_bytes, &next),
+            Err((1, "mode 1 source prefix mismatch"))
+        );
+        assert_eq!(wrong.lanes, [0, 0, 2]);
+
+        let mut stats = HybridMusicDiagnostics::default();
+        stats.observe(&old, old_bytes, &previous).unwrap();
+        stats.observe(&mixed, mixed_bytes, &next).unwrap();
+        // Left was lossy but right was not; provenance is per lane.
+        assert_eq!(
+            stats.observe(&mixed, mixed_bytes, &next),
+            Err((1, "mode 1 without a preceding lossy lane"))
+        );
+        let total_bytes = (old_bytes + mixed_bytes) as u64;
+        let summary = stats.summary(bits, mtu, 2, total_bytes, 17);
+        let expected = format!(
+            "# lhdc_hybrid_diag_v1 bits={bits} mtu={mtu} frames=2 packet_min={old_bytes} packet_max={mixed_bytes} \
+             packet_bytes={total_bytes} ch_width_min={} ch_width_max={width} src_tail_bytes=17 \
+             mode0_lanes=0 mode1_lanes=1 lossy_lanes=3 raw_enabled=0 raw_lanes=0 mode1_prefix_samples=96",
+            old.ch_len,
+        );
+        assert_eq!(summary, expected);
+
+        let steady = [3; 480];
+        let (follow, follow_bytes) = encode(&mut ctx, &steady);
+        assert!(matches!(
+            follow.channels[1].kind,
+            ChannelKind::Lossless { lpc_mode: 0, .. }
+        ));
+        stats.observe(&follow, follow_bytes, &steady).unwrap();
+        assert!(stats.lanes[0] > 0);
+    }
+}
+
 #[test]
 #[ignore = "set LHDC_TEST_PCM to a 48 kHz stereo s24le file"]
 fn measure_hybrid_music() {
@@ -2408,6 +2638,7 @@ fn measure_hybrid_music() {
     let raw = std::fs::read(path).expect("read packed stereo PCM");
     let frames = raw.chunks_exact(240 * 2 * 3);
     assert!(frames.len() > 0, "need at least one complete 5 ms frame");
+    let diagnostics = std::env::var("LHDC_HYBRID_DIAGNOSTICS").as_deref() == Ok("1");
     println!("bits,mtu,frames,both_lossless,one_lossless,both_lossy,encoded_bps");
     for bits in [24, 16] {
         let params = StreamParams {
@@ -2432,6 +2663,7 @@ fn measure_hybrid_music() {
             let mut out = vec![0; mtu as usize];
             let mut counts = [0u64; 3];
             let mut total_bytes = 0u64;
+            let mut stats = diagnostics.then(HybridMusicDiagnostics::default);
             for (index, chunk) in frames.clone().enumerate() {
                 let samples: Vec<_> = chunk
                     .chunks_exact(3)
@@ -2460,11 +2692,24 @@ fn measure_hybrid_music() {
                 }
                 counts[exact] += 1;
                 total_bytes += u64::from(bytes);
+                if let Some(stats) = stats.as_mut() {
+                    stats
+                        .observe(&decoded[0], bytes as usize, &samples)
+                        .unwrap_or_else(|(lane, reason)| {
+                            panic!("frame {index}, channel {lane}: {reason}")
+                        });
+                }
             }
             let [lossy, mixed, both] = counts;
             let total = frames.len() as u64;
             let bps = total_bytes * 8 * 200 / total;
             println!("{bits},{mtu},{total},{both},{mixed},{lossy},{bps}");
+            if let Some(stats) = stats {
+                eprintln!(
+                    "{}",
+                    stats.summary(bits, mtu, total, total_bytes, frames.remainder().len())
+                );
+            }
         }
     }
 }
