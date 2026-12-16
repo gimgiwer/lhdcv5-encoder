@@ -196,7 +196,7 @@ impl Context {
                         .abr
                         .abr_default_bitrate_inx
                         .clamp(self.enc.min_bitrate_inx, self.enc.auto_ceiling());
-                    self.enc.set_lossless_on(false);
+                    self.enc.apply_or_defer_lossless_on(false);
                     self.enc.abr.reset_counters();
                 } else {
                     upd_bitrate_inx =

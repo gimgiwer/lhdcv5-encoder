@@ -23,6 +23,7 @@ const LHDC_VERSION_1: u32 = 1;
 const LHDC_QUALITY_LOW0: u32 = 0;
 const LHDC_QUALITY_LOW2: u32 = 2;
 const LHDC_QUALITY_LOW: u32 = 5;
+const LHDC_QUALITY_HIGH: u32 = 7;
 const LHDC_QUALITY_HIGH1: u32 = 8;
 const LHDC_QUALITY_HIGH2: u32 = 9;
 const LHDC_QUALITY_HIGH5: u32 = 12;
@@ -1445,6 +1446,133 @@ fn ffi_release_timing_under_half_ms_per_5ms_frame() {
             avg_ms < 0.5,
             "release-mode encode too slow: {avg_ms:.4} ms/frame >= 0.5 ms"
         );
+    }
+}
+
+#[test]
+fn ffi_auto_finishes_admitted_raw_packet_before_disabling_raw() {
+    let g = HandleGuard::new();
+    let raw = StreamParams::new(48000, 16, true);
+    let compressed = StreamParams::new(48000, 16, false);
+    let noise = white_noise(2, 240, 16, 0x5241_5701);
+    let mut out = [0; 1924];
+    // SAFETY: The guard owns the handle and each encode uses disjoint full-size buffers.
+    unsafe {
+        let init = || {
+            assert_eq!(
+                lhdcv5BT_init_encoder(g.as_ptr(), 48000, 16, LHDC_QUALITY_HIGH, 1924, 10, 1),
+                LHDC_FRET_SUCCESS
+            );
+        };
+        let state = || {
+            let (mut lossless, mut raw) = (0, 0);
+            assert_eq!(
+                lhdcv5BT_get_lossless_status(g.as_ptr(), &mut lossless),
+                LHDC_FRET_SUCCESS
+            );
+            assert_eq!(
+                lhdcv5BT_get_lossless_raw_enabled(g.as_ptr(), &mut raw),
+                LHDC_FRET_SUCCESS
+            );
+            (lossless, raw)
+        };
+        let set_raw = |enabled| {
+            assert_eq!(
+                lhdcv5BT_set_lossless_raw_enable(g.as_ptr(), enabled),
+                LHDC_FRET_SUCCESS
+            );
+        };
+        let enter_auto = || {
+            assert_eq!(
+                lhdcv5BT_set_bitrate(g.as_ptr(), LHDC_QUALITY_AUTO),
+                LHDC_FRET_SUCCESS
+            );
+        };
+        let mut encode = |index: usize| {
+            let pcm = pack_pcm(&noise[index * 480..(index + 1) * 480], 16);
+            let (mut bytes, mut frames) = (0, 0);
+            assert_eq!(
+                lhdcv5BT_encode(
+                    g.as_ptr(),
+                    pcm.as_ptr().cast(),
+                    pcm.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut bytes,
+                    &mut frames,
+                ),
+                LHDC_FRET_SUCCESS
+            );
+            (frames, out[..bytes as usize].to_vec())
+        };
+
+        for disable_lossless in [false, true] {
+            init();
+            set_raw(1);
+            assert_eq!(state(), (1, 1));
+            assert_eq!(encode(0), (0, vec![]));
+            if disable_lossless {
+                assert_eq!(
+                    lhdcv5BT_set_lossless_enable(g.as_ptr(), 0),
+                    LHDC_FRET_SUCCESS
+                );
+                enter_auto();
+                set_raw(0);
+            } else {
+                set_raw(0);
+                enter_auto();
+            }
+            let mut rate = 0;
+            assert_eq!(
+                lhdcv5BT_get_bitrate(g.as_ptr(), &mut rate),
+                LHDC_FRET_SUCCESS
+            );
+            assert_eq!(rate, 400);
+            let (frames, wire) = encode(1);
+            assert_eq!((frames, wire.len()), (2, 1924));
+            for (f, frame) in decode_packet(&wire, 2, &raw).unwrap().iter().enumerate() {
+                assert!(frame.all_raw());
+                for (ch, channel) in frame.channels.iter().enumerate() {
+                    assert_eq!(
+                        channel.pcm.as_deref().unwrap(),
+                        frame_ch(&noise, 240, f, ch)
+                    );
+                }
+            }
+            assert_eq!(state(), (1, 1));
+
+            assert_eq!(encode(0), (0, vec![]));
+            assert_eq!(state(), (0, 0));
+            let (frames, wire) = encode(1);
+            assert_eq!((frames, wire.len()), (2, 504));
+            let lossy = StreamParams {
+                lossless_enable: !disable_lossless,
+                ..compressed
+            };
+            assert!(decode_packet(&wire, 2, &lossy)
+                .unwrap()
+                .iter()
+                .all(|f| f.all_lossy()));
+        }
+
+        init();
+        assert_eq!(encode(0), (0, vec![]));
+        set_raw(1);
+        assert_eq!(
+            lhdcv5BT_set_lossless_enable(g.as_ptr(), 0),
+            LHDC_FRET_SUCCESS
+        );
+        init();
+        assert_eq!(encode(0), (0, vec![]));
+        assert_eq!(state(), (1, 0));
+        let (frames, wire) = encode(1);
+        assert_eq!((frames, wire.len()), (2, 1128));
+        assert!(decode_packet(&wire, 2, &compressed)
+            .unwrap()
+            .iter()
+            .all(|f| f.all_lossy()));
+        enter_auto();
+        assert_eq!(state(), (0, 0));
     }
 }
 
