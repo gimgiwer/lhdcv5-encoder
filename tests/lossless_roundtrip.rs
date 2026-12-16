@@ -1104,6 +1104,162 @@ fn packet_retry_preserves_lossy_overlap_and_masking() {
 }
 
 #[test]
+fn cancelled_capacity_probe_preserves_masking() {
+    use lhdcv5::lhdc_api::{lhdc_api_internal, Error, LHDC_ENC_INTERVAL_10MS};
+    use std::f64::consts::TAU;
+
+    let mut differences = Vec::new();
+    for (sr, bits) in [(44_100, 16), (44_100, 24), (48_000, 16), (48_000, 24)] {
+        let cap = |width: u32| (width + 1) * sr / 15;
+        let pcm: Vec<Vec<u8>> = (0..7)
+            .map(|frame| {
+                let samples = (0..240)
+                    .flat_map(|i| {
+                        let j = frame * 240 + i;
+                        let t = f64::from(j) / f64::from(sr);
+                        let tone = |hz: f64, phase: f64| (TAU * hz * t + phase).sin();
+                        // Release the upper tones before the first fixture probe frame.
+                        let release = if j < 864 { 1.0 } else { 0.045 };
+                        let value = 0.11 * tone(231.0, 0.18)
+                            + release * (0.37 * tone(4651.0, 0.37) + 0.25 * tone(8479.0, 1.03));
+                        let full = f64::from((1 << (bits - 1)) - 1);
+                        [(value * full).round() as i32; 2]
+                    })
+                    .collect::<Vec<_>>();
+                pack_pcm(&samples, bits)
+            })
+            .collect();
+        let new = || {
+            let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+            ctx.init_encoder(
+                sr,
+                bits,
+                LHDC_QUALITY_AUTO,
+                LHDC_FRAME_5MS,
+                300,
+                LHDC_ENC_INTERVAL_10MS,
+            )
+            .unwrap();
+            ctx.adjust_bitrate_with_capacity(0, cap(74)).unwrap();
+            ctx
+        };
+        let [mut control, mut repeated, mut cancelled, mut admitted, mut retry] =
+            std::array::from_fn(|_| new());
+        let mut input_short = ((sr, bits) == (48_000, 16)).then(new);
+
+        const CANARY: u8 = 0xa7;
+        let encode = |ctx: &mut Context, frame: usize, width: usize, count: u32| {
+            let frame_len = 2 + 2 * width;
+            let mut out = [CANARY; 316];
+            let (mut bytes, mut frames) = (0, 0);
+            ctx.enc_process(&pcm[frame], &mut out[8..308], &mut bytes, &mut frames)
+                .unwrap();
+            let end = bytes as usize + 8;
+            assert_eq!(frames, count);
+            assert_eq!(bytes as usize, frame_len * count as usize);
+            assert!(out[..8].iter().chain(&out[end..]).all(|&b| b == CANARY));
+            for header in out[8..end].chunks_exact(frame_len) {
+                assert_eq!(
+                    usize::from(u16::from_le_bytes([header[0], header[1]])) & 1023,
+                    width,
+                );
+            }
+            out[8..end].to_vec()
+        };
+        let short = |ctx: &mut Context, short_input: bool| {
+            let mut out = [CANARY; 316];
+            let input = &pcm[4][..pcm[4].len() - usize::from(short_input)];
+            let capacity = if short_input { 300 } else { 151 };
+            let (mut bytes, mut frames) = (u32::MAX, u32::MAX);
+            assert!(matches!(
+                ctx.enc_process(input, &mut out[8..8 + capacity], &mut bytes, &mut frames),
+                Err(Error::Internal(lhdc_api_internal::Error::BufTooSmall))
+            ));
+            assert_eq!((bytes, frames), (0, 0));
+            assert_eq!(out, [CANARY; 316]);
+        };
+
+        for f in 0..4 {
+            let count = if f % 2 == 0 { 0 } else { 2 };
+            let baseline = encode(&mut control, f, 74, count);
+            for ctx in [&mut repeated, &mut cancelled, &mut admitted, &mut retry]
+                .into_iter()
+                .chain(input_short.iter_mut())
+            {
+                assert_eq!(encode(ctx, f, 74, count), baseline);
+            }
+        }
+        // Both traces receive the promotion even when they never admit it.
+        for ctx in [
+            &mut control,
+            &mut repeated,
+            &mut cancelled,
+            &mut admitted,
+            &mut retry,
+        ]
+        .into_iter()
+        .chain(input_short.iter_mut())
+        {
+            for _ in 0..101 {
+                ctx.adjust_bitrate_with_capacity(0, cap(75)).unwrap();
+            }
+        }
+
+        short(&mut retry, false);
+        assert_eq!(
+            encode(&mut retry, 4, 75, 1),
+            encode(&mut admitted, 4, 75, 1)
+        );
+        for ctx in [&mut retry, &mut admitted] {
+            ctx.adjust_bitrate_with_capacity(0, cap(74)).unwrap();
+            encode(ctx, 5, 74, 0);
+        }
+        assert_eq!(
+            encode(&mut retry, 6, 74, 2),
+            encode(&mut admitted, 6, 74, 2)
+        );
+
+        short(&mut cancelled, false);
+        if let Some(ctx) = &mut input_short {
+            short(ctx, true);
+        }
+        for ctx in [&mut control, &mut repeated, &mut cancelled]
+            .into_iter()
+            .chain(input_short.iter_mut())
+        {
+            ctx.adjust_bitrate_with_capacity(0, cap(74)).unwrap();
+            encode(ctx, 4, 74, 0);
+        }
+        let baseline = encode(&mut control, 5, 74, 2);
+        assert_eq!(baseline, encode(&mut repeated, 5, 74, 2));
+        for (reason, ctx) in [("short-output", &mut cancelled)]
+            .into_iter()
+            .chain(input_short.iter_mut().map(|ctx| ("short-input", ctx)))
+        {
+            let result = encode(ctx, 5, 74, 2);
+            if baseline == result {
+                continue;
+            }
+            let differing_bytes = [(0, 2, 76), (0, 76, 150), (150, 152, 226), (150, 226, 300)].map(
+                |(start, lo, hi)| {
+                    assert_eq!(baseline[start..start + 2], result[start..start + 2]);
+                    baseline[lo..hi]
+                        .iter()
+                        .zip(&result[lo..hi])
+                        .filter(|(a, b)| a != b)
+                        .count()
+                },
+            );
+            differences.push((reason, sr, bits, differing_bytes));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "cancelled probe changed W74 packet lanes: {differences:?}"
+    );
+}
+
+#[test]
 fn packet_repeated_lossless_setting_keeps_exact_target() {
     let mut ctx = packet_context(7, 1000, true);
     ctx.set_bitrate_bps(750_000).unwrap();

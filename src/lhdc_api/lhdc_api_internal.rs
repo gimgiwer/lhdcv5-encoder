@@ -235,6 +235,7 @@ pub struct Parameters {
     pub encoded_frame_size: u32,
     pub max_frame_per_interval: u32,
     pub update_frame_info: bool,
+    staged_frame_width: Option<i32>,
     pending_lossless_enable: Option<bool>,
     pub pending_lossless_on: Option<bool>,
     pub pending_lossless_raw: Option<bool>,
@@ -285,6 +286,7 @@ impl Parameters {
             samples_per_frame: 0,
             target_mtu_size: 0,
             update_frame_info: false,
+            staged_frame_width: None,
             pending_lossless_enable: None,
             pending_lossless_on: None,
             pending_lossless_raw: None,
@@ -471,6 +473,7 @@ impl Parameters {
         self.encode_interval = interval;
         self.max_frame_per_interval = interval.wrapping_mul(10).wrapping_div(frame_duration);
         self.input_cbuf.reset();
+        self.staged_frame_width = None;
         self.lhdc_enc.lossless_enable = is_lossless_enable && lossless_capable;
         self.lhdc_enc.lossless_on = lless_on;
         self.lhdc_enc.lossless_raw = false;
@@ -494,7 +497,7 @@ impl Parameters {
         )?;
         lhdc_enc_get_samples_per_frame(&mut samples_per_frame, &mut self.lhdc_enc);
         self.samples_per_frame = samples_per_frame as u32;
-        self.refresh_frame_size()?;
+        self.init_frame_size()?;
         update_packet_size(self)?;
         info!("Init Encoder: [sampleRate={} bit_per_sample={} bitrate={} samples_per_frame={} mtu={} encoded_frame_size={} encode_interval={} frame_duration={} frame_per_packet={} max_frame_per_interval={}",
             self.sample_rate,
@@ -581,16 +584,49 @@ impl Parameters {
         normal
     }
 
-    fn refresh_frame_size(&mut self) -> Result<()> {
+    fn frame_width_limit(&self) -> i32 {
         // Reserve the header and give both channels equal payloads.
-        let limit = ((self.host_mtu_size - 2) / 2) as i32;
+        ((self.host_mtu_size - 2) / 2) as i32
+    }
+
+    fn init_frame_size(&mut self) -> Result<()> {
+        let limit = self.frame_width_limit();
         let enc = &mut self.lhdc_enc;
-        if enc.hdr_s.enc_frm_len_provided > limit {
-            if lhdc_enc_lossy_frame_length_program(limit, &mut enc.ebuffer) < 0 {
-                return Err(Error::CodecNotReady);
-            }
-            enc.hdr_s.enc_frm_len_provided = limit;
+        let width = enc.hdr_s.enc_frm_len_provided;
+        if width > limit && lhdc_enc_lossy_frame_length_program(limit, &mut enc.ebuffer) < 0 {
+            return Err(Error::CodecNotReady);
         }
+        self.set_frame_size_metadata(width.min(limit));
+        Ok(())
+    }
+
+    fn stage_frame_size(&mut self) -> Result<()> {
+        let requested = bitrate_payload_bytes(self.target_bitrate_bps as i32, &self.lhdc_enc)?;
+        // Size the packet for preflight without changing the DSP history.
+        self.set_frame_size_metadata(requested.min(self.frame_width_limit()));
+        self.staged_frame_width = Some(requested);
+        Ok(())
+    }
+
+    fn apply_staged_frame_size(&mut self, requested: i32) -> Result<()> {
+        let enc = &mut self.lhdc_enc;
+        // Keep both width changes when the MTU clips the requested width.
+        let workspace = &mut enc.ebuffer;
+        if requested != workspace.enc_pixel_size_byte
+            && lhdc_enc_lossy_frame_length_program(requested, workspace) < 0
+        {
+            return Err(crate::enc::process::Error::BadParams.into());
+        }
+        let width = enc.hdr_s.enc_frm_len_provided;
+        if width != requested && lhdc_enc_lossy_frame_length_program(width, workspace) < 0 {
+            return Err(Error::CodecNotReady);
+        }
+        self.staged_frame_width = None;
+        Ok(())
+    }
+
+    fn set_frame_size_metadata(&mut self, width: i32) {
+        self.lhdc_enc.hdr_s.enc_frm_len_provided = width;
         let mut encoded_frame_size = 0;
         lhdc_enc_get_encoded_frame_size(&mut encoded_frame_size, &mut self.lhdc_enc);
         self.encoded_frame_size = encoded_frame_size as _;
@@ -603,7 +639,6 @@ impl Parameters {
             self.actual_bitrate = (self.actual_bitrate as f32 * 0.91875f64 as f32) as u32;
         }
         self.update_frame_info = false;
-        Ok(())
     }
 
     pub(super) fn lossless_on_next_packet(&self) -> bool {
@@ -954,8 +989,7 @@ pub(super) fn lhdcv5_encoder_encode_output(
             recalc_fpp = true;
         }
         if lhdc.update_frame_info {
-            lhdc_enc_set_bitrate(lhdc.target_bitrate_bps as i32, &mut lhdc.lhdc_enc)?;
-            lhdc.refresh_frame_size()?;
+            lhdc.stage_frame_size()?;
             recalc_fpp = true;
         }
         if recalc_fpp {
@@ -964,7 +998,7 @@ pub(super) fn lhdcv5_encoder_encode_output(
     }
     // A retry must see the same MDCT overlap, masking and predictor history.
     let max_frame = lhdc.max_frame_bytes();
-    let cbuf = &mut lhdc.input_cbuf;
+    let cbuf = &lhdc.input_cbuf;
     let will_flush = cbuf.item_count() + 1 >= lhdc.frame_per_packet as usize;
     if cbuf.empty_len() < max_frame || (will_flush && out.len() < cbuf.len() + max_frame) {
         return Err(Error::BufTooSmall);
@@ -984,15 +1018,24 @@ pub(super) fn lhdcv5_encoder_encode_output(
     if in_0.len() < input_bytes || lhdc.enc_in_buf.len() < samples {
         return Err(Error::BufTooSmall);
     }
-    let in_tmp = &mut lhdc.enc_in_buf;
-    if lhdc.bits_per_sample_ui == LHDC_ENC_IN_SMPL_FMT_S24 {
-        deinterleave::<3>(in_0, &mut in_tmp[..samples]);
-    } else if lhdc.bits_per_sample_ui == LHDC_ENC_IN_SMPL_FMT_S16 {
-        deinterleave::<2>(in_0, &mut in_tmp[..samples]);
-    } else {
-        error!("Invalid bits per sample ({})!", lhdc.bits_per_sample_ui);
-        return Err(Error::CodecNotReady);
+    let s24 = match lhdc.bits_per_sample_ui {
+        LHDC_ENC_IN_SMPL_FMT_S24 => true,
+        LHDC_ENC_IN_SMPL_FMT_S16 => false,
+        _ => {
+            error!("Invalid bits per sample ({})!", lhdc.bits_per_sample_ui);
+            return Err(Error::CodecNotReady);
+        }
+    };
+    if let Some(requested) = lhdc.staged_frame_width {
+        lhdc.apply_staged_frame_size(requested)?;
     }
+    let in_tmp = &mut lhdc.enc_in_buf;
+    if s24 {
+        deinterleave::<3>(in_0, &mut in_tmp[..samples]);
+    } else {
+        deinterleave::<2>(in_0, &mut in_tmp[..samples]);
+    }
+    let cbuf = &mut lhdc.input_cbuf;
     let out_tmp = lhdc.enc_out_buf.as_mut_bytes();
     let mut enc_bytes_cnt = 0;
     lhdc_enc_encode(in_tmp, out_tmp, &mut encoded_bytes, &mut lhdc.lhdc_enc);

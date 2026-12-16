@@ -531,16 +531,21 @@ pub fn lhdc_enc_get_samples_per_frame(s_fps: &mut i32, ctx: &mut Context) {
     *s_fps = lhdc_enc_lossy_frame_size_program(ctx);
 }
 
-pub fn lhdc_enc_set_bitrate(bitrate: i32, ctx: &mut Context) -> Result<()> {
-    let workspace = &mut ctx.ebuffer;
-    let frame_len = checked_payload_bytes(
+pub(crate) fn bitrate_payload_bytes(bitrate: i32, ctx: &Context) -> Result<i32> {
+    let workspace = &ctx.ebuffer;
+    checked_payload_bytes(
         workspace.ch_num,
         workspace.khz,
         workspace.ms,
         bitrate,
         ctx.lossless_enable,
     )
-    .ok_or(Error::BadParams)?;
+    .ok_or(Error::BadParams)
+}
+
+pub fn lhdc_enc_set_bitrate(bitrate: i32, ctx: &mut Context) -> Result<()> {
+    let frame_len = bitrate_payload_bytes(bitrate, ctx)?;
+    let workspace = &mut ctx.ebuffer;
     if frame_len != workspace.enc_pixel_size_byte
         && lhdc_enc_lossy_frame_length_program(frame_len, workspace) < 0
     {
