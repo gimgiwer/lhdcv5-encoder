@@ -2025,6 +2025,51 @@ mod tests {
     }
 
     #[test]
+    fn refinement_keeps_the_predictor_on_ties_and_outside_the_search_window() {
+        let mut enc = EncoderWorkspace::new(48000, 50, 240, 960, 48);
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        let mut arith = arith::EncoderBase::default();
+        for (bytes, scale, errors) in [(233, 1, [240.0, 240.0]), (322, 8, [8.0, 0.0])] {
+            assert_eq!(enc.reset(50, 48000, 24, 2, bytes), 0);
+            let budget = enc.enc_pixel_size_bits;
+            // At offset 3 a quarter-step is two units. One unit is an exact tie.
+            for (i, bin) in ws.shifted_mdct[..240].iter_mut().rev().enumerate() {
+                let q = if i == 0 {
+                    256
+                } else {
+                    (i as i32 * 2 % 117 + 1) * scale
+                };
+                let residual = if bytes == 233 {
+                    1
+                } else {
+                    2 * i32::from(i >= 223)
+                };
+                *bin = q * 8 + residual;
+            }
+            let level = enc.level_table.level(3);
+            let (valid, nz) = quantize_shifted_bins(
+                &ws.shifted_mdct,
+                240,
+                240,
+                level,
+                &mut ws.q_abs,
+                &mut ws.log_q,
+            );
+            let choice =
+                refine_entropy_params(&mut ws, &enc, &mut arith, 240, valid, nz, None).unwrap();
+            assert_eq!(choice.base, (budget - 15, 0, 9));
+            assert_eq!(choice.shorter, Some((budget - 17, 8)));
+            assert_eq!(
+                [15, 17].map(|spare| refined_error(&ws, 240, level, spare)),
+                errors
+            );
+            let search = bisect_offset_size(&mut ws, &mut enc, &mut arith, 0, 240, 240, budget);
+            let win = refine_winning_offset(&mut ws, &mut enc, &mut arith, 0, 240, budget, search);
+            assert_eq!((win.offset_size, win.init_bn_wire), (3, 9), "{bytes} bytes");
+        }
+    }
+
+    #[test]
     fn refinement_spends_bits_from_dc_and_skips_zero_bins() {
         let mut ws = PerceptualWorkspace::new(240, 4800);
         ws.shifted_mdct[..4].copy_from_slice(&[0, -7, 5, 8]);
