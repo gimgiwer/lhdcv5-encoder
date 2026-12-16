@@ -171,6 +171,7 @@ int32_t lhdcv5BT_get_handle(uint32_t version, HANDLE_LHDC_BT *handle);
 
 int32_t lhdcv5BT_free_handle(HANDLE_LHDC_BT handle);
 
+/* Returns the PCM sample count per channel in one codec frame. */
 int32_t lhdcv5BT_get_block_Size(HANDLE_LHDC_BT handle, uint32_t *samples_per_frame);
 
 /*
@@ -187,33 +188,48 @@ int32_t lhdcv5BT_init_encoder_ex(HANDLE_LHDC_BT handle, uint32_t sampling_freq,
                                  uint32_t is_lossless_enable);
 
 /*
+ * Pass one frame of signed, interleaved little-endian stereo PCM. For N samples
+ * per channel from lhdcv5BT_get_block_Size, supply 4*N bytes for S16 or 6*N for
+ * packed S24 (three bytes per sample, not a 32-bit slot). Extra input bytes do
+ * not encode another frame. out_buf_bytes is the output capacity in bytes.
+ *
  * Encode borrows both buffers until it returns. Keep initialized PCM unchanged
  * and keep the output buffer exclusively writable for the full declared
  * lengths. Each buffer must be within one allocation, and the two must not
  * overlap. Use separate writable counters outside both buffers to keep both
  * results. Output may be uninitialized. On success, read only the packet prefix
- * reported in p_out_bytes.
+ * reported in p_out_bytes. p_out_frames counts the codec frames in that packet.
+ * Both counts are zero when a successful call buffers a frame without emitting
+ * a packet. LHDC_FRET_BUF_NOT_ENOUGH can indicate short PCM or short output.
  */
 int32_t lhdcv5BT_encode(HANDLE_LHDC_BT handle, void *p_in_pcm, uint32_t pcm_bytes,
                         uint8_t *p_out_buf, uint32_t out_buf_bytes, uint32_t *p_out_bytes,
                         uint32_t *p_out_frames);
 
+/* Reports the rounded target in kb/s, not the emitted codec rate. */
 int32_t lhdcv5BT_get_bitrate(HANDLE_LHDC_BT handle, uint32_t *bitrate);
 
 int32_t lhdcv5BT_set_bitrate(HANDLE_LHDC_BT handle, uint32_t bitrate_inx);
 
+/* Sets a stereo payload target in bit/s, excluding LHDC frame headers. */
 int32_t lhdcv5BT_set_bitrate_bps(HANDLE_LHDC_BT handle, uint32_t bitrate_bps);
 
 int32_t lhdcv5BT_set_max_bitrate(HANDLE_LHDC_BT handle, uint32_t max_bitrate_inx);
 
 int32_t lhdcv5BT_set_min_bitrate(HANDLE_LHDC_BT handle, uint32_t min_bitrate_inx);
 
-/* Use on every non-RAW AUTO tick. Supply the LHDC budget in bits/s after
- * transport overhead and any margin. Changes apply from the next packet.
- * Budgets below the minimum return an error without changing the rate. */
+/*
+ * Use on every non-RAW AUTO tick. queueLen counts packets waiting in the
+ * caller's transport queue. Supply usable codec capacity in bit/s, including
+ * LHDC frame headers, after reserving transport overhead and any margin.
+ * Changes apply from the next packet. Budgets below the minimum return an
+ * error without changing the rate.
+ */
 int32_t lhdcv5BT_adjust_bitrate_with_capacity(HANDLE_LHDC_BT handle,
                                               uint32_t queueLen,
                                               uint32_t capacity_bps);
+
+/* queueLen counts packets waiting in the caller's transport queue. */
 int32_t lhdcv5BT_adjust_bitrate(HANDLE_LHDC_BT handle, uint32_t queueLen);
 
 int32_t lhdcv5BT_get_bitrate_inx(HANDLE_LHDC_BT handle, uint32_t bitrate, uint32_t *bitrate_inx);

@@ -12,17 +12,17 @@ The Rust library exports `lhdcv5BT_*` from `liblhdcv5.so` using [this crate's he
 | --- | --- | --- | --- |
 | `lhdcv5BT_get_handle` | `int32_t (uint32_t version, HANDLE_LHDC_BT *h)` | `int32_t (int32_t version, HANDLE_LHDC_BT *h)` | Allocates encoder context (`version = 1` for `VERSION_1`). |
 | `lhdcv5BT_free_handle` | `int32_t (HANDLE_LHDC_BT h)` | `int32_t (HANDLE_LHDC_BT h)` | Frees encoder context. |
-| `lhdcv5BT_get_block_Size` | `int32_t (HANDLE_LHDC_BT h, uint32_t *samples_per_frame)` | `int32_t (HANDLE_LHDC_BT h, int32_t *samples_per_frame)` | Returns PCM samples per frame per channel (`240` for 48 kHz 5 ms, `480` for 96 kHz 5 ms). |
+| `lhdcv5BT_get_block_Size` | `int32_t (HANDLE_LHDC_BT h, uint32_t *samples_per_frame)` | `int32_t (HANDLE_LHDC_BT h, int32_t *samples_per_frame)` | Returns PCM samples per channel in one frame (`240` at 44.1/48 kHz, `480` at 96 kHz, `960` at 192 kHz). |
 | `lhdcv5BT_init_encoder` | `int32_t (h, uint32_t sr, uint32_t bits, uint32_t bitrate_inx, uint32_t mtu, uint32_t interval, uint32_t is_lossless_enable)` | V5.2.5 `.so`: reads 6 params (`h..interval`, hardcodes `frame_duration = 50`, `is_lossless_enable = 0` to `lhdcv5_util_init_encoder`). V5.2.5 header: 9 params, ending with `is_br128_enable`. Pinned AOSP17 header and source: 8 params, with `frame_duration` after `bits` and `is_lossless_enable` last. | ABI divergence; see Section 1.4. |
-| `lhdcv5BT_encode` | `int32_t (h, void *in_pcm, uint32_t in_bytes, uint8_t *out, uint32_t out_buf_bytes, uint32_t *out_bytes, uint32_t *out_frames)` | Legacy 6-arg `(h, in_pcm, in_bytes, out, out_bytes, out_frames)` | Encodes one PCM block (`samples_per_frame * ch * padded_sample_bytes`) into `out[..out_buf_bytes]`; returns `LHDC_FRET_BUF_NOT_ENOUGH` (`-11`) if too small. |
+| `lhdcv5BT_encode` | `int32_t (h, void *in_pcm, uint32_t in_bytes, uint8_t *out, uint32_t out_buf_bytes, uint32_t *out_bytes, uint32_t *out_frames)` | Legacy 6-arg `(h, in_pcm, in_bytes, out, out_bytes, out_frames)` | Consumes one interleaved, signed little-endian stereo PCM frame: `4*N` bytes for S16 or `6*N` for packed S24, where `N` is the sample count per channel. Extra bytes do not encode another frame. `out_buf_bytes` is output capacity in bytes; the counters report emitted packet bytes and codec frames, or both zero while buffering. Short PCM or short output can return `LHDC_FRET_BUF_NOT_ENOUGH` (`-11`). |
 
 ### 1.2 Bitrate, MTU, and lossless control symbols
 
 | Symbol | Purpose | Behavior across targets |
 | --- | --- | --- |
-| `lhdcv5BT_get_bitrate` | Query active target bitrate (kbps) | Required by PipeWire `a2dp-codec-lhdc.c` and AOSP. |
+| `lhdcv5BT_get_bitrate` | Query rounded target bitrate (kb/s), not the emitted bitrate | Required by PipeWire `a2dp-codec-lhdc.c` and AOSP. |
 | `lhdcv5BT_set_bitrate` | Set active bitrate (`bitrate_inx`) | Required by PipeWire ABR and AOSP. |
-| `lhdcv5BT_set_bitrate_bps` | Set target bitrate in bps (`uint32_t bitrate_bps`) | Clamps non-zero values to `[table[min_inx]*1000, table[max_inx]*1000]`; rejects `0` with `-1`; updates `lossless_on` at `>= table[HIGH]*1000` when lossless is enabled. |
+| `lhdcv5BT_set_bitrate_bps` | Set the nominal stereo payload target in bit/s, excluding LHDC frame headers (`uint32_t bitrate_bps`) | Clamps non-zero values to `[table[min_inx]*1000, table[max_inx]*1000]`; rejects `0` with `-1`; updates `lossless_on` at `>= table[HIGH]*1000` when lossless is enabled. |
 | `lhdcv5BT_set_max_bitrate` | Set ABR/VBR upper ceiling (`bitrate_inx`) | Clamps ceiling; AOSP Rust drops values above `1000`. |
 | `lhdcv5BT_set_min_bitrate` | Set ABR/VBR lower floor (`bitrate_inx`) | Clamps floor. |
 | `lhdcv5BT_adjust_bitrate` | Run internal ABR/VBR step from BT `queueLength` | The Savitech AOSP17 caller invokes it in AUTO. The pinned AOSP Rust caller records queue length but leaves the ABR call disabled; pinned upstream PipeWire has no codec feedback callback. |
