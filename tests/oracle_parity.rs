@@ -468,6 +468,148 @@ fn python_decoder_checks_native_raw_sample_geometry() {
 }
 
 #[test]
+fn manually_packed_mode1_p8_shift8_matches_both_decoders() {
+    use common::ref_decoder::{decode_lossless_channel, unscramble};
+    use lhdcv5::lhdc_api::LHDC_QUALITY_LOW;
+    use lhdcv5::lhdc_enc::lossless::{
+        arith::encode_quotients,
+        dataout::pack_lossless_channel,
+        lpc::{residuals, QuantLpc},
+        nbyte_esti::{fixed_bit_overhead, warmup_fits_mode1},
+    };
+    use std::{io::Write, process::Stdio};
+
+    let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+    ctx.init_encoder_ex(
+        48000,
+        24,
+        LHDC_QUALITY_LOW,
+        LHDC_FRAME_5MS,
+        350,
+        LHDC_ENC_INTERVAL_10MS,
+        false,
+    )
+    .unwrap();
+    let previous = [7, -19].repeat(240);
+    let params = StreamParams {
+        lossless_enable: false,
+        ..StreamParams::new(48000, 24, false)
+    };
+    let mut out = [0; 350];
+    let (mut bytes, mut frames) = (0, 0);
+    ctx.enc_process(&pack_pcm(&previous, 24), &mut out, &mut bytes, &mut frames)
+        .unwrap();
+    assert_eq!((ctx.lossless_status(), frames), (0, 1));
+    assert!(decode_packet(&out[..bytes as usize], 1, &params).unwrap()[0].all_lossy());
+
+    // Only the predecessor is an ordinary streamed encode. Force this
+    // legal channel layout because the current fitter cannot emit shift 8.
+    let right = frame_ch(&previous, 240, 0, 1);
+    let left = frame_ch(&previous, 240, 0, 0);
+    let prefix = expected_prefix(&right[144..]);
+    assert!(prefix.iter().any(|&v| v != 0));
+    assert_ne!(prefix, expected_prefix(&left[144..]));
+    let mut block = [0; 336];
+    block[..96].copy_from_slice(&prefix);
+    block[96..].fill(-7);
+    block[96 + 17] = 13;
+    let lpc = QuantLpc {
+        order: 8,
+        shift: 8,
+        q: [-10, -2, 3, -2, 3, -4, 10, 251],
+    };
+    assert!(warmup_fits_mode1(&block, lpc.order, 24));
+    let mut zz = [0; 328];
+    residuals(&block, &lpc, &mut zz);
+    // Check negative fractional prediction uses floor, not truncation.
+    let mut fractional_negative = false;
+    for (i, &got) in zz.iter().enumerate() {
+        let acc: i32 = lpc
+            .q
+            .iter()
+            .zip(&block[i..i + 8])
+            .map(|(&w, &x)| w * x)
+            .sum();
+        let r = block[i + 8] - acc.div_euclid(256);
+        fractional_negative |= acc < 0 && acc % 256 != 0;
+        assert_eq!(got, (if r < 0 { -2 * r - 1 } else { 2 * r }) as u32);
+    }
+    assert!(fractional_negative);
+    let k = 3;
+    let mut channel = [0; 656];
+    let mut arith = [0; 656];
+    let max_arith = (8 * channel.len() - fixed_bit_overhead(8, zz.len(), k, 1, 24)) / 8;
+    let len = encode_quotients(&zz, k, &mut arith[..max_arith]).unwrap();
+    let used = pack_lossless_channel(
+        1,
+        &lpc,
+        &arith[..len],
+        k,
+        &zz,
+        &block[..8],
+        24,
+        &mut channel,
+    )
+    .unwrap();
+    assert!((1..=channel.len()).contains(&used));
+
+    let parsed =
+        decode_lossless_channel(&unscramble(&channel), &StreamParams::new(48000, 24, false))
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        parsed.kind,
+        ChannelKind::Lossless {
+            lpc_mode: 1,
+            order: 8,
+            lpc_shift: 8,
+            k_rice: 3
+        }
+    );
+    assert_eq!(parsed.block.as_deref(), Some(&block[..]));
+    assert_eq!(parsed.pcm.as_deref(), Some(&block[96..]));
+
+    let script = r#"
+import math
+import sys
+from verify_spec_decode import decode_compressed_lossless_channel, unscramble_channel
+
+packet = sys.stdin.buffer.read()
+assert len(packet) == 656
+data = unscramble_channel(packet)
+s = []
+for i in range(96):
+    t = math.sin((math.pi / 2) * (i + 0.5) / 96)
+    s.append(math.sin((math.pi / 2) * t * t))
+def pcm_round(value):
+    return int(math.copysign(math.floor(abs(value) + 0.5), value))
+prefix = [pcm_round(-19 * (w * w) + 19 * (w * s[95 - i])) for i, w in enumerate(s)]
+assert any(prefix)
+body = [-7] * 240
+body[17] = 13
+assert decode_compressed_lossless_channel(data, 336, 0, 24) == prefix + body
+assert decode_compressed_lossless_channel(data, 240, 96, 24) == body
+"#;
+    let mut python = Command::new("python3")
+        // Keep the oracle assertions enabled and avoid bytecode artifacts.
+        .args(["-B", "-E", "-c"])
+        .arg(script)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run independent Python spec decoder");
+    python.stdin.take().unwrap().write_all(&channel).unwrap();
+    let result = python.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
 fn python_decoder_wraps_lpc_sum_and_residual() {
     use lhdcv5::lhdc_enc::lossless::{
         arith::encode_quotients,
