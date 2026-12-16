@@ -1089,6 +1089,44 @@ fn pending_enable_uses_the_new_bitrate_table() {
 }
 
 #[test]
+fn queue_feedback_preserves_an_explicit_pending_rate_at_44100() {
+    for (bits, high) in [(16, 900_000), (24, 1_350_000)] {
+        let params = StreamParams::new(44_100, bits, false);
+        for requested in [high, high + 50_000] {
+            let run = |partial, busy| {
+                enable_transition(params, partial, |ctx| {
+                    ctx.set_lossless_enable(true).unwrap();
+                    ctx.set_bitrate_bps(requested).unwrap();
+                    ctx.adjust_bitrate(0).unwrap();
+                    for _ in 0..busy {
+                        ctx.adjust_bitrate(1).unwrap();
+                    }
+                })
+            };
+            for busy in [0, 4] {
+                let actual = run(true, busy);
+                assert_eq!((actual.0, actual.1), (requested / 1000, 1));
+                assert_eq!(actual, run(false, busy));
+            }
+            // Until the last lossy packet drains, its backlog window still applies.
+            let (kbps, mode, _, wire) = run(true, 5);
+            assert_eq!((kbps, mode), (480, 0));
+            assert!(decode_packet(&wire, 2, &params)
+                .unwrap()
+                .iter()
+                .all(|f| f.all_lossy()));
+        }
+        let (kbps, mode, _, _) = enable_transition(params, true, |ctx| {
+            ctx.set_lossless_enable(true).unwrap();
+            for _ in 0..3600 {
+                ctx.adjust_bitrate(0).unwrap();
+            }
+        });
+        assert_eq!((kbps, mode), (((high / 2940 - 1) * 2940 + 500) / 1000, 0));
+    }
+}
+
+#[test]
 fn canceling_a_pending_enable_drops_the_manual_promotion() {
     for (bits, high) in [(16, 900_000), (24, 1_350_000), (24, 2_100_000)] {
         let params = StreamParams::new(44_100, bits, false);

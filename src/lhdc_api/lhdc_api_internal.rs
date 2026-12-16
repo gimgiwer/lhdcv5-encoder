@@ -1165,8 +1165,11 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
         promotion
     };
     let waiting = rated_promotion.is_some() && hybrid_sample_rate;
-    let limit = if waiting && budget.is_none() {
-        // Queue-only feedback cannot confirm headroom above LOW.
+    let manual_44k = lhdc.sample_rate == LHDC_ENC_IN_SR_44100HZ
+        && lhdc.pending_lossless_enable != Some(false)
+        && lhdc.pending_lossless_on == Some(true);
+    let limit = if (waiting || manual_44k) && budget.is_none() {
+        // Queue feedback can preserve a pending HIGH request, not raise it.
         limit.min(current.max(low))
     } else if promotion.is_some() {
         // Leave HIGH for lossless even if the budget fits it on an isolated tick.
