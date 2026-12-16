@@ -1383,6 +1383,135 @@ fn ffi_bitrate_mtu_clamping_reset_abr_and_raw_congestion_demotion() {
 }
 
 #[test]
+fn ffi_reset_abr_uses_the_next_packet_mode() {
+    for (sr, step) in [(44_100, 2940), (48_000, 3200)] {
+        for (bits, high, default_vbr) in [(16, 900_000, 1_100_000), (24, 1_350_000, 1_650_000)] {
+            let params = StreamParams::new(sr, bits, false);
+            for (origin, next) in [(false, true), (true, false), (false, false), (true, true)] {
+                // Change the target after a drain, during a packet, or just before a drain.
+                // In the last case, reset after the drain but before admitting the next frame.
+                for (before_change_drain, before_reset_drain, ceiling) in [
+                    (true, false, LHDC_QUALITY_HIGH5),
+                    (false, false, LHDC_QUALITY_HIGH5),
+                    (false, true, LHDC_QUALITY_HIGH5),
+                    (true, false, LHDC_QUALITY_HIGH),
+                    (false, false, LHDC_QUALITY_HIGH),
+                    (false, true, LHDC_QUALITY_HIGH),
+                ] {
+                    let g = HandleGuard::new();
+                    // SAFETY: The guard owns the handle; PCM and encoded buffers are disjoint.
+                    unsafe {
+                        assert_eq!(
+                            lhdcv5BT_init_encoder(
+                                g.as_ptr(),
+                                sr,
+                                bits,
+                                LHDC_QUALITY_AUTO,
+                                4096,
+                                10,
+                                1
+                            ),
+                            LHDC_FRET_SUCCESS
+                        );
+                        assert_eq!(
+                            lhdcv5BT_set_abr_default_bitrate_inx(g.as_ptr(), LHDC_QUALITY_LOW2),
+                            LHDC_FRET_SUCCESS
+                        );
+                        assert_eq!(
+                            lhdcv5BT_set_max_bitrate(g.as_ptr(), ceiling),
+                            LHDC_FRET_SUCCESS
+                        );
+                        let starting_bps = if origin { high } else { 192_000 };
+                        assert_eq!(
+                            lhdcv5BT_set_bitrate_bps(g.as_ptr(), starting_bps),
+                            LHDC_FRET_SUCCESS
+                        );
+
+                        let samples = |i| [51 + 3 * i, -33 - i];
+                        let encode = |i| {
+                            let pcm = pack_pcm(&samples(i).repeat(240), bits);
+                            let mut out = [0; 4096];
+                            let (mut bytes, mut frames) = (0, 0);
+                            assert_eq!(
+                                lhdcv5BT_encode(
+                                    g.as_ptr(),
+                                    pcm.as_ptr().cast(),
+                                    pcm.len() as u32,
+                                    out.as_mut_ptr(),
+                                    out.len() as u32,
+                                    &mut bytes,
+                                    &mut frames
+                                ),
+                                LHDC_FRET_SUCCESS
+                            );
+                            (out, bytes, frames)
+                        };
+                        let check = |i, bps, compressed| {
+                            let (out, bytes, frames) = encode(i);
+                            let channel_bytes = bps / step;
+                            assert_eq!(
+                                (bytes, frames),
+                                (2 * (2 + 2 * channel_bytes), 2),
+                                "{sr} Hz, {bits} bits, {origin}->{next}, ceiling={ceiling}, reset before drain: {}",
+                                !before_change_drain && !before_reset_drain
+                            );
+                            let decoded =
+                                decode_packet(&out[..bytes as usize], frames as usize, &params)
+                                    .unwrap();
+                            for (frame, i) in decoded.into_iter().zip(i - 1..=i) {
+                                assert_eq!(frame.ch_len, channel_bytes as usize);
+                                if compressed {
+                                    for (channel, sample) in frame.channels.iter().zip(samples(i)) {
+                                        assert_eq!(
+                                            channel.pcm.as_deref(),
+                                            Some(&[sample; 240][..])
+                                        );
+                                    }
+                                } else {
+                                    assert!(frame.all_lossy());
+                                }
+                            }
+                        };
+                        let (_, bytes, frames) = encode(0);
+                        assert_eq!((bytes, frames), (0, 0));
+                        if before_change_drain {
+                            check(1, starting_bps, origin);
+                        }
+                        if next != origin {
+                            assert_eq!(
+                                lhdcv5BT_set_bitrate_bps(
+                                    g.as_ptr(),
+                                    if next { high } else { 400_000 }
+                                ),
+                                LHDC_FRET_SUCCESS
+                            );
+                        }
+                        if before_reset_drain {
+                            check(1, starting_bps, origin);
+                        }
+                        assert_eq!(
+                            lhdcv5BT_set_bitrate(g.as_ptr(), LHDC_QUALITY_CTRL_RESET_ABR),
+                            LHDC_FRET_SUCCESS
+                        );
+                        if !before_change_drain && !before_reset_drain {
+                            check(1, starting_bps, origin);
+                        }
+                        let (_, bytes, frames) = encode(2);
+                        assert_eq!((bytes, frames), (0, 0));
+                        let vbr = if ceiling == LHDC_QUALITY_HIGH {
+                            high
+                        } else {
+                            default_vbr
+                        };
+                        check(3, if next { vbr } else { 192_000 }, next);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ffi_release_timing_under_half_ms_per_5ms_frame() {
     let g = HandleGuard::new();
     let frames = 200usize;

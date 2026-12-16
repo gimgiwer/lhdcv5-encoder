@@ -591,6 +591,14 @@ impl Parameters {
         Ok(())
     }
 
+    pub(super) fn lossless_on_next_packet(&self) -> bool {
+        self.pending_lossless_enable
+            .unwrap_or(self.lhdc_enc.lossless_enable)
+            && self
+                .pending_lossless_on
+                .unwrap_or(self.lhdc_enc.lossless_on)
+    }
+
     pub fn set_lossless_on(&mut self, on: bool) {
         let allow = on && self.lhdc_enc.lossless_enable;
         self.abr.is_lless_on = if allow { 1 } else { 0 };
