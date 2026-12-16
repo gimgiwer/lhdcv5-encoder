@@ -316,9 +316,54 @@ impl Context {
         Ok(())
     }
 
-    /// Call on every non-RAW AUTO tick with estimated sustainable payload throughput.
-    /// Supply the full LHDC budget after transport overhead and any desired margin.
-    /// Changes apply from the next packet. Infeasible budgets leave the rate unchanged.
+    /// Call on each non-RAW AUTO feedback tick. `queue_len` counts packets waiting in the caller's transport queue, not frames buffered by the encoder. `capacity_bps` includes the LHDC frame headers, but not RTP or other transport overhead or any margin reserved by the caller.
+    ///
+    /// Changes apply from the next packet. If the budget cannot fit the negotiated minimum, the call returns an error and leaves the previous rate in place. Do not retry an infeasible budget as a queue-only update.
+    ///
+    /// # Example
+    ///
+    /// The feedback values below are supplied by the caller. At 48 kHz, the 320 kbps floor needs 323,200 bit/s on the wire: a 202-byte frame every 5 ms.
+    ///
+    /// ```
+    /// use lhdcv5::lhdc_api::{
+    ///     lhdc_api_internal, Context, Error, Result, LHDC_ENC_INTERVAL_10MS, LHDC_FRAME_5MS,
+    ///     LHDC_QUALITY_AUTO, LHDC_QUALITY_LOW4, LHDC_VERSION_1,
+    /// };
+    ///
+    /// let mut encoder = Context::new(LHDC_VERSION_1)?;
+    /// encoder.init_encoder(
+    ///     48_000,
+    ///     16,
+    ///     LHDC_QUALITY_AUTO,
+    ///     LHDC_FRAME_5MS,
+    ///     665,
+    ///     LHDC_ENC_INTERVAL_10MS,
+    /// )?;
+    /// encoder.set_min_bitrate_inx(LHDC_QUALITY_LOW4)?;
+    ///
+    /// let pcm = [0; 240 * 2 * 2]; // 240 samples/channel, packed stereo S16LE
+    /// let mut output = [0; 665]; // full codec MTU
+    /// let mut encode = |encoder: &mut Context| -> Result<_> {
+    ///     let (mut bytes, mut frames) = (0, 0);
+    ///     encoder.enc_process(&pcm, &mut output, &mut bytes, &mut frames)?;
+    ///     Ok((bytes, frames))
+    /// };
+    ///
+    /// encoder.adjust_bitrate_with_capacity(0, 403_200)?;
+    /// assert_eq!(encode(&mut encoder)?, (0, 0)); // one frame, no packet yet
+    ///
+    /// let queued_packets = 1; // already waiting to be sent
+    /// encoder.adjust_bitrate_with_capacity(queued_packets, 323_200)?;
+    /// assert!(matches!(
+    ///     encoder.adjust_bitrate_with_capacity(queued_packets, 323_199),
+    ///     Err(Error::Internal(lhdc_api_internal::Error::InvalidInputParam))
+    /// ));
+    ///
+    /// assert_eq!(encode(&mut encoder)?, (504, 2)); // finish the admitted packet
+    /// assert_eq!(encode(&mut encoder)?, (0, 0));
+    /// assert_eq!(encode(&mut encoder)?, (404, 2)); // first packet at the new rate
+    /// # Ok::<(), Error>(())
+    /// ```
     pub fn adjust_bitrate_with_capacity(
         &mut self,
         queue_len: u32,
