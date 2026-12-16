@@ -114,6 +114,8 @@ With lossless enabled, AUTO uses the same queue filter and byte steps while reco
 
 In active lossless mode a nonempty queue starts a four-reading window. Each reading contributes at most 12 packets. A total of 24 or more switches the target back to LOW on the next tick. Resetting ABR clears both the queue history and the lossless statistics.
 
+When the transport supplies capacity, the clean interval must also fit a full lossless tier on every reading. Promotion is capped at the lowest tier ceiling observed during that interval. An active compressed-lossless stream steps down to a fitting tier at the next packet boundary, or falls to lossy when HIGH no longer fits. Budgets below the negotiated minimum are rejected without changing state. Keep RAW on queue-only feedback because raw fallback can be larger than its nominal compressed frame.
+
 Lossless promotion requires explicit opt-in, a supported format, and room for a complete HIGH frame under both the quality limit and MTU. Only enable it for a receiver known to decode lossless frames. The queue length does not measure available link throughput. If a transport already controls the bitrate, use its controller with the bitrate setters and leave the library's AUTO loop idle.
 
 ### 2.1 `lhdcv5_abr_para_t` state fields

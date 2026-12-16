@@ -96,6 +96,7 @@ pub struct AbrVbrState {
     pub abr_max_bitrate_inx: u32,
     pub up_bitrate_cnt: u32,
     previous_capacity_limit: Option<u32>,
+    budgeted_promotion: Option<(u32, u32)>,
     pub dn_bitrate_cnt: u32,
     pub dn_bitrate_sum: u32,
     pub lless_up_bitrate_sum: u32,
@@ -126,6 +127,7 @@ impl AbrVbrState {
             abr_max_bitrate_inx: LHDC_ENC_IN_QUALITY_MAX_BITRATE,
             up_bitrate_cnt: 0,
             previous_capacity_limit: None,
+            budgeted_promotion: None,
             dn_bitrate_cnt: 0,
             dn_bitrate_sum: 0,
             lless_up_bitrate_sum: 0,
@@ -162,6 +164,7 @@ impl AbrVbrState {
     pub fn reset_abr_counters(&mut self) {
         self.up_bitrate_cnt = 0;
         self.previous_capacity_limit = None;
+        self.budgeted_promotion = None;
         self.dn_bitrate_cnt = 0;
         self.dn_bitrate_sum = 0;
     }
@@ -963,11 +966,16 @@ pub fn lhdcv5_encoder_encode(
 }
 
 pub fn lhdcv5_encoder_vbr_process(lhdc: &mut Parameters) -> Result<()> {
+    let ceiling = lhdc.auto_ceiling();
+    adjust_compressed_vbr(lhdc, ceiling)
+}
+
+fn adjust_compressed_vbr(lhdc: &mut Parameters, ceiling: u32) -> Result<()> {
     lhdc.abr.lless_up_check_bitrate_cnt = lhdc.abr.lless_up_check_bitrate_cnt.wrapping_add(1);
     lhdc.abr.lless_dn_check_bitrate_cnt = lhdc.abr.lless_dn_check_bitrate_cnt.wrapping_add(1);
 
     let min_vbr = LHDC_ENC_IN_QUALITY_HIGH.max(lhdc.min_bitrate_inx);
-    let max_vbr = LHDC_ENC_IN_QUALITY_HIGH5.min(lhdc.auto_ceiling());
+    let max_vbr = LHDC_ENC_IN_QUALITY_HIGH5.min(ceiling);
     let cur_inx = lhdcv5_encoder_get_bitrate_inx(lhdc.last_bitrate, lhdc.bitrate_table)?;
 
     if lhdc.abr.lless_dn_check_bitrate_cnt >= lhdc.abr.lless_dn_rate_time_cnt {
@@ -1026,7 +1034,8 @@ pub(super) fn adjust_with_capacity(
     capacity_bps: u32,
 ) -> Result<()> {
     if lhdc.quality_status != LHDC_ENC_IN_QUALITY_AUTO
-        || lhdc.abr.is_lless_enabled != 0
+        || (lhdc.lhdc_enc.lossless_enable
+            && (lhdc.lhdc_enc.lossless_raw || lhdc.pending_lossless_raw == Some(true)))
         || lhdc.sample_rate == 0
         || lhdc.samples_per_frame == 0
     {
@@ -1035,7 +1044,35 @@ pub(super) fn adjust_with_capacity(
     // The transport supplies the usable budget after reserving its own overhead.
     let budget = u64::from(capacity_bps) * u64::from(lhdc.samples_per_frame)
         / (8 * u64::from(lhdc.sample_rate));
-    adjust_lossy(lhdc, queue_len, Some(budget))
+    if lhdc.abr.is_lless_on != 1 && lhdc.pending_lossless_on != Some(true) {
+        return adjust_lossy(lhdc, queue_len, Some(budget));
+    }
+
+    // Validate before touching counters or a partially assembled packet.
+    let limit = lhdc.lossy_limit(budget)?;
+    let ceiling = lhdc
+        .ceiling_for_bytes(budget)
+        .filter(|&i| i >= LHDC_ENC_IN_QUALITY_HIGH);
+    if let Some(ceiling) = ceiling.filter(|_| lhdc.pending_lossless_on != Some(false)) {
+        if lhdc.target_bitrate_bps > lhdc.bitrate_table[ceiling as usize] * 1000 {
+            lhdcv5_encoder_set_target_bitrate_inx(lhdc, ceiling)?;
+            lhdc.abr.reset_vbr_up_counters();
+            lhdc.abr.reset_vbr_dn_counters();
+        }
+        let threshold = (VBR_DEMOTE_TO_LOSSY_QLENGTH_THRESHOLD + 1) * ABR_DOWN_RATE_TIME_CNT;
+        if lhdc.abr.observe_backlog(queue_len, threshold / 2) < threshold {
+            return if lhdc.abr.is_lless_on == 1 {
+                adjust_compressed_vbr(lhdc, ceiling)
+            } else {
+                Ok(()) // The last lossy packet must finish before promotion.
+            };
+        }
+    }
+
+    let low = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_LOW as usize] * 1000;
+    lhdcv5_encoder_set_bitrate_bps(lhdc, low.min(limit))?;
+    lhdc.abr.reset_counters();
+    Ok(())
 }
 
 fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> Result<()> {
@@ -1051,10 +1088,18 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
         .then(|| lhdc.auto_ceiling())
         .filter(|&ceiling| ceiling >= LHDC_ENC_IN_QUALITY_HIGH);
     // Keep the full clean interval at LOW before switching packet formats.
-    let waiting = promotion.is_some() && matches!(lhdc.sample_rate, 48000 | 96000);
+    let hybrid_sample_rate = matches!(lhdc.sample_rate, 48000 | 96000);
+    let rated_promotion = if let Some(budget) = budget {
+        promotion
+            .and_then(|_| lhdc.ceiling_for_bytes(budget))
+            .filter(|&tier| tier >= LHDC_ENC_IN_QUALITY_HIGH)
+    } else {
+        promotion
+    };
+    let waiting = rated_promotion.is_some() && hybrid_sample_rate;
     let limit = if waiting {
         limit.min(current.max(low))
-    } else if promotion.is_some() {
+    } else if promotion.is_some() && !hybrid_sample_rate {
         // At 44.1 kHz AUTO stays lossy even when manual lossless is available.
         let high = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_HIGH as usize] * 1000;
         limit.min(((high / step - 1) * step).max(minimum))
@@ -1086,8 +1131,23 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
         target = target.min(reduced.max(minimum));
         abr.up_bitrate_cnt = 0;
     }
-    let ready = queue_len == 0 && current >= low && abr.up_bitrate_cnt >= ABR_UP_RATE_TIME_CNT;
-    if let Some(ceiling) = promotion.filter(|_| waiting && ready) {
+    let clean_low = queue_len == 0 && current >= low;
+    let ready_ceiling = if budget.is_some() {
+        if let Some(ceiling) = rated_promotion.filter(|_| waiting && clean_low) {
+            let (ticks, supported) = abr.budgeted_promotion.unwrap_or((0, ceiling));
+            let supported = ceiling.min(supported);
+            abr.budgeted_promotion = Some((ticks + 1, supported));
+            (ticks >= ABR_UP_RATE_TIME_CNT).then_some(supported)
+        } else {
+            abr.budgeted_promotion = None;
+            None
+        }
+    } else {
+        abr.budgeted_promotion = None;
+        rated_promotion
+            .filter(|_| waiting && clean_low && abr.up_bitrate_cnt >= ABR_UP_RATE_TIME_CNT)
+    };
+    if let Some(ceiling) = ready_ceiling {
         let index = LHDC_ENC_IN_QUALITY_HIGH2.clamp(lhdc.min_bitrate_inx, ceiling);
         lhdcv5_encoder_set_target_bitrate_inx(lhdc, index)?;
         lhdc.abr.reset_counters();

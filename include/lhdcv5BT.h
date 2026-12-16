@@ -194,7 +194,7 @@ int32_t lhdcv5BT_set_max_bitrate(HANDLE_LHDC_BT handle, uint32_t max_bitrate_inx
 
 int32_t lhdcv5BT_set_min_bitrate(HANDLE_LHDC_BT handle, uint32_t min_bitrate_inx);
 
-/* Use on every lossy AUTO tick. Supply the LHDC budget in bits/s after
+/* Use on every non-RAW AUTO tick. Supply the LHDC budget in bits/s after
  * transport overhead and any margin. Changes apply from the next packet.
  * Budgets below the minimum return an error without changing the rate. */
 int32_t lhdcv5BT_adjust_bitrate_with_capacity(HANDLE_LHDC_BT handle,

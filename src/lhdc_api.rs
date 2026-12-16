@@ -313,7 +313,7 @@ impl Context {
         Ok(())
     }
 
-    /// Call on every lossy AUTO tick with estimated sustainable payload throughput.
+    /// Call on every non-RAW AUTO tick with estimated sustainable payload throughput.
     /// Supply the full LHDC budget after transport overhead and any desired margin.
     /// Changes apply from the next packet. Infeasible budgets leave the rate unchanged.
     pub fn adjust_bitrate_with_capacity(
