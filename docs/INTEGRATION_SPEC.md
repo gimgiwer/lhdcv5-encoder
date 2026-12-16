@@ -248,13 +248,13 @@ Base crate: `vendor_ref/aosp-liblhdcv5/aosp/` (`Cargo.toml`, `src/lib.rs`, `src/
 | **Bitrate cap** (`enc/process.rs`) | `lhdc_enc_init` and `lhdc_enc_set_bitrate` originally rejected `bitrate > 1000000`. | Supports up to `1400` kbps (16-bit), `2100` kbps (24-bit 48k), `4200` kbps (24-bit 96k), plus `UNLIMIT = 1536000`. | Cap raised to `6_400_000` bps in `lhdc_enc_init` and `lhdc_enc_set_bitrate`; bitrate table selection caps 192 kHz / 24-bit at `1400` kbps when lossless is inactive. |
 | **Bitrate tables** (`lhdc_api_internal.rs`) | Android 17's library defines `HIGH2 = 9` and `AUTO = 13`; the stack's ABR setting `9` is a separate value (Section 1.3). | Full 15-entry tables (`LOW0..UNLIMIT`, `900..1400`, `1350..2100`, `2700..4200`); `AUTO = 13`. | `13 = AUTO`, `9..12 = HIGH2..HIGH5`. No `9` alias for AUTO. |
 | **Context & workspace fields** (`enc/context.rs`, `lhdc_enc_workspace.rs`) | Only lossy quantization/header state; no lossless enable/raw flags, lossless LPC buffers, or raw PCM fallback path. | `Context` / `workspace` tracks `is_lossless_enable`, `is_lossless_on`, `is_lossless_raw`, `lhdcv5_abr_para_t` lossless/VBR counters, and circular output packet buffer (`cirbuf`). | `Context`, `AbrVbrState`, `CircularBuffer`, and `LosslessEncoder` wired in `enc/context.rs`, `lhdc_api_internal.rs`, `cirbuf.rs`, and `lhdc_enc/lossless/`. |
-| **C ABI symbols** (`ffi.rs`, `include/lhdcv5BT.h`) | Exports 10 `lhdcv5BT_*` functions; `init_encoder` takes 7 args (ignores arg 7 `reserved`). | Adds `lhdcv5BT_set_lossless_raw_enable`, `lhdcv5BT_get_bitrate_inx`, `lhdcv5BT_set_target_bitrate_inx`, `lhdcv5BT_adjust_bitrate` (hybrid), `lhdcv5BT_set_abr_*`, V5.3.0.1 lossless enable/status getters. | Exports 22 `lhdcv5BT_*` shims in `src/ffi.rs` (`include/lhdcv5BT.h`, `lhdcv5.pc.in`, `build.rs` SONAME `liblhdcv5.so`) without panicking on null/overlapping/unaligned pointers; interprets arg 7 of `lhdcv5BT_init_encoder` as `is_lossless_enable` and exports `lhdcv5BT_init_encoder_ex` and `lhdcv5BT_set_bitrate_bps`. |
+| **C ABI symbols** (`ffi.rs`, `include/lhdcv5BT.h`) | Exports 10 `lhdcv5BT_*` functions; `init_encoder` takes 7 args (ignores arg 7 `reserved`). | Adds `lhdcv5BT_set_lossless_raw_enable`, `lhdcv5BT_get_bitrate_inx`, `lhdcv5BT_set_target_bitrate_inx`, `lhdcv5BT_adjust_bitrate` (hybrid), `lhdcv5BT_set_abr_*`, V5.3.0.1 lossless enable/status getters. | Exports 23 `lhdcv5BT_*` shims in `src/ffi.rs` (`include/lhdcv5BT.h`, `lhdcv5.pc.in`, `build.rs` SONAME `liblhdcv5.so`) without panicking on null/overlapping/unaligned pointers; interprets arg 7 of `lhdcv5BT_init_encoder` as `is_lossless_enable` and exports `lhdcv5BT_init_encoder_ex` and `lhdcv5BT_set_bitrate_bps`. |
 
 ### 4.2 Rust module layout
 
 ```text
 ├── build.rs                         # Sets cdylib SONAME=liblhdcv5.so
-├── include/lhdcv5BT.h               # Self-contained C ABI header (22 lhdcv5BT_* declarations)
+├── include/lhdcv5BT.h               # Self-contained C ABI header (23 lhdcv5BT_* declarations)
 ├── lhdcv5.pc.in                     # pkg-config template (-llhdcv5)
 └── src/
     ├── lib.rs

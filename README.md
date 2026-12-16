@@ -49,6 +49,19 @@ cargo build --release
 
 Outputs `target/release/liblhdcv5.so` (`SONAME=liblhdcv5.so`), `liblhdcv5.rlib`, and `liblhdcv5.a`.
 
+### Optional AArch64 GNU/Linux cross-build
+
+With the Rust `aarch64-unknown-linux-gnu` standard library, a matching GNU cross-linker and sysroot, and the locked dependencies already cached:
+
+```sh
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+  RUSTFLAGS='-C target-cpu=generic' \
+  cargo build --locked --offline --release --lib --target aarch64-unknown-linux-gnu
+readelf --version-info target/aarch64-unknown-linux-gnu/release/liblhdcv5.so
+```
+
+Check the ELF's required symbol versions against the oldest sysroot you intend to support. One tested build linked `log10f@GLIBC_2.43` from its sysroot; that requirement belongs to that binary, not to the encoder. AArch64 GNU/Linux userspace testing under QEMU does not validate Android/Bionic or Bluetooth receiver hardware.
+
 ### pkg-config and C header
 
 Generate `lhdcv5.pc` from `lhdcv5.pc.in` for your target prefix (for example `/usr`):
