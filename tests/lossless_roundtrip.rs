@@ -1500,6 +1500,61 @@ fn capacity_hybrid_promotion_uses_lowest_confirmed_ceiling() {
 }
 
 #[test]
+fn capacity_hybrid_uses_lossy_headroom_when_capacity_crosses_high() {
+    for (sr, bits, mtu, high_capacity, lossy_kbps, lossy_bytes, high_kbps, high_bytes) in [
+        (44100, 16, 1000, 902_580, 897, 612, 900, 614),
+        (44100, 24, 1000, 1_352_400, 1347, 918, 1350, 920),
+        (48000, 16, 1000, 902_400, 896, 562, 900, 564),
+        (48000, 24, 1000, 1_350_400, 1344, 842, 1350, 844),
+        (96000, 24, 2200, 2_700_800, 2694, 1686, 2700, 1688),
+    ] {
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(sr, bits, LHDC_QUALITY_AUTO, LHDC_FRAME_5MS, mtu, 10, true)
+            .unwrap();
+        let params = StreamParams::new(sr, bits, false);
+        let pcm = vec![0; params.n() * 2 * (bits as usize / 8)];
+        let mut out = [0; 2200];
+        let mut check_packet = |ctx: &mut Context, kbps, status, frame_bytes| {
+            let (mut bytes, mut frames) = (0, 0);
+            ctx.enc_process(&pcm, &mut out, &mut bytes, &mut frames)
+                .unwrap();
+            assert_eq!(
+                (ctx.last_bitrate(), ctx.lossless_status(), bytes, frames),
+                (kbps, status, frame_bytes, 1),
+                "{sr} Hz, {bits} bits"
+            );
+            let frame = decode_frame(&out[..bytes as usize], &params).unwrap();
+            if status == 0 {
+                assert!(frame.all_lossy());
+            } else {
+                assert!(frame.all_lossless());
+            }
+        };
+        for _ in 0..350 {
+            ctx.adjust_bitrate_with_capacity(0, high_capacity - 1)
+                .unwrap();
+            ctx.adjust_bitrate_with_capacity(0, high_capacity).unwrap();
+            assert_eq!(ctx.lossless_status(), 0);
+        }
+        for capacity in [high_capacity, high_capacity - 1] {
+            ctx.adjust_bitrate_with_capacity(0, capacity).unwrap();
+            check_packet(&mut ctx, lossy_kbps, 0, lossy_bytes);
+        }
+        for _ in 0..300 {
+            ctx.adjust_bitrate_with_capacity(0, high_capacity).unwrap();
+            assert_eq!(ctx.lossless_status(), 0);
+        }
+        check_packet(&mut ctx, lossy_kbps, 0, lossy_bytes);
+        ctx.adjust_bitrate_with_capacity(0, high_capacity).unwrap();
+        if sr == 44100 {
+            check_packet(&mut ctx, lossy_kbps, 0, lossy_bytes);
+        } else {
+            check_packet(&mut ctx, high_kbps, 1, high_bytes);
+        }
+    }
+}
+
+#[test]
 fn capacity_hybrid_spike_restarts_promotion_with_a_fresh_ceiling() {
     let mut ctx = packet_context(LHDC_QUALITY_AUTO, 1000, true);
     for _ in 0..300 {

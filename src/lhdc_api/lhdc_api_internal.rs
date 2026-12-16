@@ -1087,7 +1087,6 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
         .lossless_enable
         .then(|| lhdc.auto_ceiling())
         .filter(|&ceiling| ceiling >= LHDC_ENC_IN_QUALITY_HIGH);
-    // Keep the full clean interval at LOW before switching packet formats.
     let hybrid_sample_rate = matches!(lhdc.sample_rate, 48000 | 96000);
     let rated_promotion = if let Some(budget) = budget {
         promotion
@@ -1097,10 +1096,11 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
         promotion
     };
     let waiting = rated_promotion.is_some() && hybrid_sample_rate;
-    let limit = if waiting {
+    let limit = if waiting && budget.is_none() {
+        // Queue-only feedback cannot confirm headroom above LOW.
         limit.min(current.max(low))
-    } else if promotion.is_some() && !hybrid_sample_rate {
-        // At 44.1 kHz AUTO stays lossy even when manual lossless is available.
+    } else if promotion.is_some() {
+        // Leave HIGH for lossless even if the budget fits it on an isolated tick.
         let high = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_HIGH as usize] * 1000;
         limit.min(((high / step - 1) * step).max(minimum))
     } else {
