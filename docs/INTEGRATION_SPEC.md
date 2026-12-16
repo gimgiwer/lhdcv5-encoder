@@ -182,9 +182,9 @@ Key verified rules in `liblhdcv5BT_enc.so` and `src/lhdcv5BT_abr.c`:
    - **VBR+ (`lhdcv5_util_vbr_plus_process` @ `0x1038c`, used in V5.3.0.1 when `raw_enable == 1`)**: skips the UP/lossy-ratio branch and only checks `lless_dnCheckBitrateCnt >= lless_dnRateTimeCnt`, stepping `bitrate_inx` by `-1` down from `HIGH5` inside `(min_vbr, max_vbr]` before resetting UP VBR counters.
    - Increments `lless_upCheckBitrateCnt` and `lless_dnCheckBitrateCnt` by `1` per call (`0x10e60`, `0x105a0`).
 
-## 3. PipeWire `a2dp-codec-lhdc.c` patch plan (`realme Buds Air 8 Pro`)
+## 3. PipeWire integration and receiver verification
 
-Target device A2DP capabilities (`P0..P10`, 11-byte `a2dp_lhdc_v5_t`):
+Recorded realme Buds Air8 Pro A2DP capabilities (FW `1.1.0.90`, 11-byte `a2dp_lhdc_v5_t`). These are peer advertisements, not the selected configuration or proof of playback:
 
 `3a 05 00 00 35 4c 35 06 11 f7 80`
 
@@ -198,51 +198,37 @@ Target device A2DP capabilities (`P0..P10`, 11-byte `a2dp_lhdc_v5_t`):
 | `9` | `features` | `0xf7` | `LLESS48K (0x80) \| LL (0x40) \| LLESS24BIT (0x20) \| LLESS96K (0x10) \| META (0x04) \| JAS (0x02) \| AR (0x01)` |
 | `10` | `reserved` | `0x80` | `LLESS_RAW (0x80)` |
 
-### 3.1 Capability negotiation (`a2dp-codec-caps.h` & `a2dp-codec-lhdc.c`)
+The [firmware trace](https://github.com/gimgiwer/realme-buds-air8-pro-firmware/blob/b40ac9314ad632454e16332cf507cce85256076e/docs/lhdc-lossless.md) follows the advertised flag into staging-buffer sizing. The registered slot-8 decoder chain does not select a separate lossless core on this path. The extracted core rejected the tested lossless vectors in emulation; working lossy playback on these earbuds does not validate compressed lossless or RAW.
 
-1. **Define missing feature flags in `spa/plugins/bluez5/a2dp-codec-caps.h`**:
-   - In `features` (`byte[9]`): `LHDC_V5_FEATURE_AR = 0x01`, `LHDC_V5_FEATURE_JAS = 0x02`, `LHDC_V5_FEATURE_META = 0x04`, `LHDC_V5_FEATURE_LARC = 0x08`, `LHDC_V5_FEATURE_LLESS96K = 0x10`, `LHDC_V5_FEATURE_LLESS24BIT = 0x20`, `LHDC_V5_FEATURE_LL = 0x40`, `LHDC_V5_FEATURE_LLESS48K = 0x80`.
-   - In `reserved` (`byte[10]`): `LHDC_V5_FEATURE_LLESS_RAW = 0x80`.
-2. **`codec_fill_caps` (`a2dp-codec-lhdc.c:309-310`)**:
-   - Advertise `.features = LHDC_V5_FEATURE_LL | LHDC_V5_FEATURE_LLESS48K | LHDC_V5_FEATURE_LLESS24BIT` (optionally add `LHDC_V5_FEATURE_LLESS96K` when 96 kHz lossless is enabled) and `.reserved = LHDC_V5_FEATURE_LLESS_RAW`.
-3. **`codec_select_config` & `codec_validate_config` (`a2dp-codec-lhdc.c:355-356` and validation)**:
-   - On `realme Buds Air 8 Pro`, peer `byte[9]` has `0xf7` (`AR | JAS | META` set alongside `LLESS48K`). Zeroing `AR | JAS | META` is mandatory:
-     - Compute `lossless_ok`: `rate == 48000` with `(peer_features & LHDC_V5_FEATURE_LLESS48K)` (or `rate == 96000` with `LHDC_V5_FEATURE_LLESS96K`), `24`-bit allowed only if `peer_features & LHDC_V5_FEATURE_LLESS24BIT`, and `encoder_mtu` or codec caps permit lossless.
-     - Explicitly mask `conf.features &= ~(LHDC_V5_FEATURE_AR | LHDC_V5_FEATURE_JAS | LHDC_V5_FEATURE_META | LHDC_V5_FEATURE_LARC)`.
-     - Set `LHDC_V5_FEATURE_LLESS48K` when `rate == 48000` lossless is chosen (or `LHDC_V5_FEATURE_LLESS96K` for 96 kHz), `LHDC_V5_FEATURE_LLESS24BIT` if 24-bit, plus `LHDC_V5_FEATURE_LL` if supported. For `48k + S24 + LL + LLESS48K + LLESS24BIT`, `conf.features = 0xe0` (or `0xf0` with `LLESS96K` capability preserved if allowed).
-     - Preserve `conf.reserved = (caps.reserved & LHDC_V5_FEATURE_LLESS_RAW)` ONLY when lossless is active (`lossless_ok`); otherwise `conf.reserved = 0`.
-   - Note for `byte[7]` (`0x06`): peer reports `LHDC_V5_MAX_BITRATE_1000K` (`0x00` in upper nibble) alongside `16b (0x04) | 24b (0x02)`. Lossless VBR and raw bitrates (`1100..2100`) are implied by `LLESS48K` and `LLESS_RAW`, not `byte[7]` lossy ceiling bits.
+### 3.1 Capability negotiation
 
-### 3.2 Lifting the `2-DH5` (`679 B`) ceiling to `3-DH5` (`1021 B`)
+[Upstream PipeWire’s LHDC v5 source plugin](https://github.com/PipeWire/pipewire/blob/9badfb1aab321279029797b7881e4cb4e87e8493/spa/plugins/bluez5/a2dp-codec-lhdc.c) negotiates only the `LL` low-latency feature, clears the reserved byte and initializes the encoder with `is_lossless = 0`. Replacing the encoder library alone does not activate lossless. The experimental `feat/lhdc5-lossless` branch is separate; its 888-byte (48 kHz) and 1692-byte (96 kHz) encoder MTU gates are source policy, not codec limits.
 
-PipeWire receives `size_t mtu` from BlueZ `transport->write_mtu` (`media-sink.c:1974`) and derives `encoder_mtu = mtu - 14` (`a2dp-codec-lhdc.c:607`). Two places in `a2dp-codec-lhdc.c` must adapt:
+A lossless-aware source must opt in as well as verify the receiver: select mutually supported rate/depth and lossless flags, leave unsupported AR/JAS/META/LARC features clear, and budget a complete frame at the selected tier. Keep RAW disabled for the initial test. RAW uses separate length-based framing and can require a larger packet than compressed lossless. Do not infer a lossless tier from the peer’s lossy bitrate field.
 
-1. **Detect lossless link feasibility at `codec_init`**:
-   - When `conf.features & (LHDC_V5_FEATURE_LLESS48K | LHDC_V5_FEATURE_LLESS96K)`:
-     - Check negotiated `encoder_mtu >= 888` (requires `write_mtu >= 902`, satisfied by `3-DH5` = `1021` / `1023 B`, where `encoder_mtu = 1007` / `1009 B`).
-     - If `mtu < 902` (e.g., `2-DH5` at `679 B`, `encoder_mtu = 665 B`), do NOT permit 24-bit lossless (`>= 1350 kbps` = `843.75 B`) or `raw` (`1440 B`). Either fall back to lossy ABR mode (`is_lossless_enable = 0`, clamped by `clamp_max_bitrate_for_mtu`) or limit 16-bit lossless to tiers whose single frame fits `encoder_mtu` (`900 kbps` = `562.5 B`, `1000 kbps` = `625 B`).
-2. **Lift `clamp_max_bitrate_for_mtu` (`a2dp-codec-lhdc.c:524-564`)**:
-   - Currently `clamp_max_bitrate_for_mtu` iterates downward through lossy tiers (`<= 1000 kbps`) using `frame_bytes = bitrate * 1000 * block_samples / (rate * 8) + 4`.
-   - When `is_lossless` is active on `3-DH5` (`encoder_mtu >= 888`), extend the candidate ceiling to `HIGH5` (`12`: `1400 kbps` for 16-bit, `2100 kbps` for 24-bit 48k) and allow `mtu`-sized lossless VBR frames without capping `max_bitrate_index` at `1000 kbps` (`8`). Specifically:
-     - For `16-bit 48 kHz` (`block_samples = 240`), `1400 kbps` needs `875 + 2 = 877 B <= 888 B`, so `HIGH5 (12)` passes the `<= encoder_mtu` check on `3-DH5`.
-     - For `24-bit 48 kHz` compressed lossless (`1350..2100 kbps`), `HIGH (7, 1350 kbps) = 843.75 B` and `HIGH1 (8, 1500 kbps) = 937.5 B` fit `encoder_mtu = 1007 B` (`3-DH5`), while actual lossless frames vary dynamically up to `encoder_mtu` (with 13-bit header when `>= 1024 B`). Only clamp `max_bitrate_index` to lossy `679 B` limits when `is_lossless == 0` or `encoder_mtu < 888`.
-     - If `LLESS_RAW` (`0x80` in `reserved`) is negotiated on `3-DH5`, uncompressed 48 kHz 24-bit stereo 5 ms is `1440 B`. Call `lhdcv5BT_set_lossless_raw_enable(1)` so the core falls back to compressed lossless whenever a raw frame exceeds packet bounds.
+### 3.2 Frame size and transport budget
 
-### 3.3 Runtime ABR / VBR invocation without breaking lossy fallback
+The PipeWire RTP wrapper uses 12 bytes of RTP header and two bytes for LHDC frame count, latency and sequence, leaving `encoder_mtu = write_mtu - 14`. For a 48 or 96 kHz stereo 5 ms frame with a two-byte LHDC header, the Rust encoder uses `2 + 2 * floor(nominal_bps / 3200)` bytes. Each channel is rounded down separately. Size the packet using the negotiated media channel write MTU, not the controller ACL packet length or an EDR packet-type label.
 
-In `a2dp-codec-lhdc.c`:
-1. **`init_lhdc_handle` (`a2dp-codec-lhdc.c:465-485`)**:
-   - Add `bool lossless` and `bool lossless_raw`.
-   - Pass `is_lossless = lossless ? 1 : 0` as the 7th argument of `lhdcv5BT_init_encoder` (`0` preserves exact lossy behavior).
-   - If `lossless_raw && lossless`, call `lhdcv5BT_set_lossless_raw_enable(lhdc, 1)` (guard with weak/dlsym lookup or compile against the updated header).
-   - Select initial bitrate index: when lossless, start at `LHDCV5_QUALITY_HIGH` (`7`) or `LOW` (`5`, `400 kbps`) if warming up via ABR; when lossy, keep existing initial bitrate logic.
-2. **`codec_abr_process` (`a2dp-codec-lhdc.c`)**:
-   - Keep PipeWire's existing lossy ABR loop intact when `!lossless` or `encoder_mtu < 888`.
-   - When `lossless` is active, either:
-     - Delegate queue-based ABR/VBR transitions to `lhdcv5BT_adjust_bitrate(lhdc, queue_frames)` after initializing with `LHDCV5_QUALITY_AUTO` (`13`), OR
-     - Have PipeWire's existing `abr_process` step across `64..400` in lossy fallback and switch into `HIGH..HIGH5` (`7..12`) when queue delay stays near zero, monitoring `lhdcv5BT_get_bitrate` so packet packing drops to `1` frame per packet when `frame_bytes > encoder_mtu / 2`.
-3. **Packetization in `codec_encode` (`a2dp-codec-lhdc.c`)**:
-   - Preserve `rtp_lhdc_payload_header` (`2` bytes, sequence + frame count) and ensure `dst_out <= encoder_mtu`. Because `lhdcv5BT_encode` writes `frame_num` frames up to `encoder_mtu` (and `1` frame per packet when lossless `5 ms` frame >= `504 B`), `codec_encode` already emits each encoded chunk directly as an RTP packet as long as `out_bytes` (`*dst_out`) is written into the `mtu`-sized buffer.
+| Stream | Nominal target | LHDC bytes per frame | Minimum write MTU with this wrapper |
+| --- | ---: | ---: | ---: |
+| 48 kHz S16 compressed | 900 kbps (HIGH) | 564 | 578 |
+| 48 kHz S16 compressed | 1000 kbps (HIGH1) | 626 | 640 |
+| 48 kHz S16 compressed | 1400 kbps (HIGH5) | 876 | 890 |
+| 48 kHz S24 compressed | 1350 kbps (HIGH) | 844 | 858 |
+| 48 kHz S24 compressed | 1500 kbps (HIGH1) | 938 | 952 |
+| 48 kHz S24 compressed | 2100 kbps (HIGH5) | 1314 | 1328 |
+| 48 kHz S16 RAW | 240 samples/channel | 962 | 976 |
+| 48 kHz S24 RAW | 240 samples/channel | 1442 | 1456 |
+| 96 kHz S24 compressed | 2700 kbps (HIGH) | 1688 | 1702 |
+
+The recorded 679-byte write MTU leaves 665 bytes for LHDC, enough for one S16 HIGH or HIGH1 frame but not S24 HIGH. Fitting the frame does not prove that the receiver decodes it or that the link can sustain the bitrate. At 44.1 kHz, each frame still carries 240 samples, so the frame step is 2940 bit/s rather than 3200 bit/s; lossless AUTO promotion is not enabled at 44.1 kHz. Header v2 is used for active lossless with RAW enabled, or for negotiated 96 kHz lossless, regardless of frame size. See [the bitstream specification](LOSSLESS_SPEC.md#2-outer-frame-header-and-channel-scrambling).
+
+### 3.3 Receiver verification
+
+1. With a documented lossless receiver and a supported stock source, record both firmware versions and play local 48 kHz stereo S16 test audio. Capture AVDTP capabilities, the accepted configuration, media write MTU and actual media frames if the source exposes them. [BlueZ btmon](https://github.com/bluez/bluez/blob/master/doc/btmon.rst) and [Android HCI snoop logs](https://source.android.com/docs/core/connect/bluetooth/verifying_debugging) can capture the exchange. Hardware offload can leave media payloads out of a host trace. Keep raw logs local.
+2. Keep the receiver on stock firmware. On a lossless-aware source using this library, record the encoder revision and capture the same information with RAW off and a fixed fitting tier. Use a low-level nonconstant stereo signal for compressed lossless and a louder or incompressible interval followed by the first signal to exercise fallback and recovery. Reassemble media packets, separate RTP and the two-byte LHDC media header, and use its frame count and the negotiated format to decode each codec frame. Check the MTU and both channel kinds. Compare decoded lossless samples with the PCM passed to the encoder. A lossless flag in `Get Capabilities`, an accepted configuration, or clean playback alone does not identify which frames were lossless.
+3. Continuous playback with confirmed lossless frames tests receiver interoperability for that configuration. A bit-exact receiver result requires a digital PCM capture after the receiver’s decoder and before EQ, volume, or resampling; an HCI trace or microphone recording cannot provide it. Repeat for S24, RAW or other rates only where the stock pair actually negotiates the mode and the link has room. Test adaptive mode separately so a fallback cannot hide a decoder rejection.
 
 ## 4. Rust module layout and AOSP reconciliation
 
