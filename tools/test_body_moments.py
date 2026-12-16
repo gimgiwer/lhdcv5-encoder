@@ -4,13 +4,25 @@ import cmath
 import io
 import json
 import math
+import random
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from body_moments import Body, BodyCapture, BodyPlan, load_plan, write_sidecar
+from body_moments import (
+    BINS,
+    Body,
+    BodyCapture,
+    BodyPlan,
+    _projection_plan,
+    compare,
+    load_plan,
+    project,
+    write_sidecar,
+)
 from measure_music import common_48k_samples, main, measure
 
 
@@ -39,6 +51,63 @@ def plan_file(path: Path, rate: int, starts: tuple[int, ...] = (4411,)) -> None:
 
 
 class BodyMomentsTest(unittest.TestCase):
+    def test_selected_bins_match_signed_direct_dft(self) -> None:
+        n = 1920
+        self.assertEqual(BINS, (*range(12, 61), *range(252, 481)))
+        rng = random.Random(180317)
+        x = [
+            (rng.randrange(-(2**23), 2**23) / 2**23)
+            * (0.5 * (1 - math.cos(math.tau * i / (n - 1))))
+            for i in range(n)
+        ]
+        # Direct sum with a centered angle, independent of the FFT's strides.
+        roots = [
+            cmath.exp(1j * math.tau * ((-j + n // 2) % n - n // 2) / n)
+            for j in range(n)
+        ]
+        tol = 16 * sys.float_info.epsilon * math.fsum(map(abs, x))
+        for k, got in zip(BINS, project(x), strict=True):
+            terms = [v * roots[(k * i) % n] for i, v in enumerate(x)]
+            want = complex(
+                math.fsum(z.real for z in terms), math.fsum(z.imag for z in terms)
+            )
+            with self.subTest(bin=k):
+                self.assertLessEqual(abs(got - want), tol)
+
+    def test_direct_band_error_at_one_lsb_and_near_zero(self) -> None:
+        n = 1920
+        weight = 16 / (3 * n * (n - 1))
+        rng = random.Random(180317)
+        pcm = [rng.randrange(-(2**23), 2**23) for _ in range(n)]
+        j = 913
+        hann = [0.5 * (1 - math.cos(math.tau * i / (n - 1))) for i in range(n)]
+        a = [v * w / 2**23 for v, w in zip(pcm, hann, strict=True)]
+        pcm[j] += 1
+        b = [v * w / 2**23 for v, w in zip(pcm, hann, strict=True)]
+
+        # Odd multiples of bin 240 lie outside both measured bands.
+        null = [0.125, 0.125, 0.0, -0.125, -0.125, -0.125, 0.0, 0.125] * (n // 8)
+        perturbed = null.copy()
+        perturbed[958] = 2.0**-46
+        x, y = project(a), project(b)
+        x_null, y_null = project(null), project(perturbed)
+        zero = project([0.0] * n)
+        self.assertEqual(zero, [0j] * len(BINS))
+        self.assertEqual(compare(x, x, weight)["sse"], 0)
+        self.assertEqual(compare(x, zero, weight)["syy"], 0)
+
+        for region in (slice(49), slice(49, None)):
+            bins = len(BINS[region])
+            # An impulse has equal power in every unweighted DFT bin.
+            want = weight * bins * (hann[j] / 2**23) ** 2
+            row = compare(x[region], y[region], weight)
+            self.assertTrue(math.isclose(row["sse"], want, rel_tol=1e-7))
+
+            row = compare(x_null[region], y_null[region], weight)
+            want = weight * bins * (2.0**-46) ** 2
+            self.assertLess(row["sxx"], 1e-31)
+            self.assertLess(abs(row["sse"] - want), 1e-33)
+
     def test_signed_phase_with_absolute_ceil_mapped_window(self) -> None:
         cap = BodyCapture(BodyPlan("A", (Body("B", 4411),)))
         cap.prepare(44100, 48000, 44100)
@@ -145,6 +214,9 @@ class BodyMomentsTest(unittest.TestCase):
                     patch(
                         "measure_music.opus_reference", side_effect=pretend_opus
                     ) as opus,
+                    patch(
+                        "body_moments._projection_plan", wraps=_projection_plan
+                    ) as fft_plan,
                 ):
                     output.append(
                         measure(
@@ -160,6 +232,7 @@ class BodyMomentsTest(unittest.TestCase):
                             **options,
                         )
                     )
+                    self.assertEqual(bool(fft_plan.call_count), bool(options))
                     self.assertEqual(
                         [x.args[2] for x in opus.call_args_list],
                         [128000, 129600, 235200, 508800],

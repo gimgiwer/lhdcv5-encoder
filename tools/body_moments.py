@@ -1,5 +1,6 @@
 """Fixed-window stereo band moments for measure_music."""
 
+import cmath
 import json
 import math
 import os
@@ -11,6 +12,10 @@ from pathlib import Path
 
 BINS = (*range(12, 61), *range(252, 481))
 BAND_SPLIT = 49
+PHASES = 15
+FFT_BITS = 7
+FFT_SIZE = 1 << FFT_BITS
+BODY_SAMPLES = PHASES * FFT_SIZE
 
 
 @dataclass(frozen=True)
@@ -84,27 +89,53 @@ def load_plan(plan: Path, output: Path, rate: int, clips: int) -> list[BodyPlan]
     return result
 
 
-@lru_cache(maxsize=2)
-def kernel(n: int) -> tuple[list[float], list[complex], float]:
+@lru_cache(maxsize=1)
+def _window() -> tuple[list[float], float]:
+    n = BODY_SAMPLES
     hann = [0.5 * (1 - math.cos(math.tau * i / (n - 1))) for i in range(n)]
-    angles = [math.tau * k / n for k in BINS]
-    return (
-        hann,
-        [complex(math.cos(x), math.sin(x)) for x in angles],
-        2 / (n * math.fsum(w * w for w in hann)),
+    return hann, 2 / (n * math.fsum(w * w for w in hann))
+
+
+@lru_cache(maxsize=1)
+def _projection_plan():
+    roots = tuple(
+        cmath.exp(-1j * math.tau * k / BODY_SAMPLES) for k in range(BODY_SAMPLES)
     )
+    permutation = tuple(
+        int(f"{j:0{FFT_BITS}b}"[::-1], 2) * PHASES for j in range(FFT_SIZE)
+    )
+    stages = []
+    for level in range(FFT_BITS):
+        half = 1 << level
+        stride = BODY_SAMPLES // (2 * half)
+        stages.append((half, roots[: half * stride : stride]))
+    selected = tuple(
+        (k % FFT_SIZE, tuple(roots[(k * r) % BODY_SAMPLES] for r in range(PHASES)))
+        for k in BINS
+    )
+    return permutation, tuple(stages), selected
 
 
-def project(samples: list[float], phase: list[complex]) -> list[complex]:
-    result = []
-    for z in phase:
-        p = q = 0.0
-        c = 2 * z.real
-        for v in samples:
-            p, q = v + c * p - q, p
-        # The integer-bin Goertzel phase returns the exp(-iωn) DFT.
-        result.append(z * p - q)
-    return result
+def project(samples: list[float]) -> list[complex]:
+    if len(samples) != BODY_SAMPLES:
+        raise ValueError(f"Expected a {BODY_SAMPLES}-sample body")
+    permutation, stages, selected = _projection_plan()
+    # Split n = 15*m + r. The DFT of each stride uses k % 128;
+    # the remaining phase depends only on k and r.
+    residues = []
+    for r in range(PHASES):
+        values = [samples[r + j] for j in permutation]
+        for half, weights in stages:
+            for start in range(0, FFT_SIZE, 2 * half):
+                for left, w in enumerate(weights, start):
+                    right = left + half
+                    a, b = values[left], w * values[right]
+                    values[left], values[right] = a + b, a - b
+        residues.append(values)
+    return [
+        sum((w * values[j] for w, values in zip(weights, residues, strict=True)), 0j)
+        for j, weights in selected
+    ]
 
 
 def compare(x: list[complex], y: list[complex], weight: float) -> dict[str, float]:
@@ -134,7 +165,7 @@ class BodyCapture:
     def prepare(self, native_rate: int, samples: int, native_samples: int) -> None:
         self.native_samples = native_samples
         self.samples = samples
-        self.n = 1920
+        self.n = BODY_SAMPLES
         span = native_rate // 25
         for body in self.plan.bodies:
             a = body.start if native_rate == 48000 else (160 * body.start + 146) // 147
@@ -157,7 +188,7 @@ class BodyCapture:
             )
 
     def spectra(self, pcm: Path) -> list[tuple[list[complex], list[complex]]]:
-        hann, phase, _ = kernel(self.n)
+        hann, _ = _window()
         result = []
         with pcm.open("rb") as stream:
             for a in self.starts:
@@ -176,11 +207,11 @@ class BodyCapture:
                     )
                     mid.append((left + right) * (w / 2**24))
                     side.append((left - right) * (w / 2**24))
-                result.append((project(mid, phase), project(side, phase)))
+                result.append((project(mid), project(side)))
         return result
 
     def arm(self, pcm: Path, actual: int, target: int) -> dict[str, object]:
-        _, _, weight = kernel(self.n)
+        _, weight = _window()
         records = []
         for body, source, output in zip(
             self.plan.bodies, self.reference, self.spectra(pcm), strict=True
