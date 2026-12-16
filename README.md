@@ -191,6 +191,8 @@ The tool checks the bitrate grid and decoded length (complete 240-sample frames 
 
 At a negotiated compressed-lossless tier, the streaming encoder keeps the standard predictor and Rice parameter whenever they fit. If the channel exceeds its byte budget, the encoder retries with the same LPC analysis and overlap history. In mode 1, every predictor needs the first five warmup samples to fit their fields. If only a later sample overflows, the encoder tries a shorter predictor that codes that sample as a residual. A successful retry can avoid a larger RAW frame or a lossy fallback without changing the compressed frame budget or decoder syntax. AUTO still needs room for a full tier before promotion. At a manual target, the encoder can trim a frame to the MTU and still carry lossless PCM if compression fits. Neither behavior establishes receiver support.
 
+Even at HIGH5, not every PCM block fits in a compressed lossless frame. For negotiated RAW fallback to work, a complete stereo RAW frame must fit the configured encoder MTU and the space reserved for the output packet. At either 44.1 or 48 kHz, that takes 962 bytes for 16-bit PCM or 1,442 bytes for 24-bit PCM, including the two-byte LHDC frame header but excluding [transport overhead](docs/INTEGRATION_SPEC.md#32-frame-size-and-transport-budget).
+
 Set `LHDC_TEST_PCM` to a local file containing packed little-endian 24-bit stereo PCM at 48 kHz. The test reads the file into memory and processes complete 5 ms frames. It runs both the original PCM and a 16-bit truncation at five MTUs with HIGH5 and compressed lossless enabled.
 
 ```sh
