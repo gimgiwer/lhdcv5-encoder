@@ -468,6 +468,187 @@ fn python_decoder_checks_native_raw_sample_geometry() {
 }
 
 #[test]
+fn rust_and_python_decode_native_44k1_raw_transition() {
+    use std::{io::Write, process::Stdio};
+
+    const N: usize = 240;
+    const M: usize = 96;
+    const GUARD: usize = 5;
+    let zero = [0; 2 * N];
+    let mut pipe = Vec::new();
+    for (bits, width, raw_width, ll_header, raw_header) in [
+        (16, 306, 480, [0x32, 0x05], [0xe0, 0x05]),
+        (24, 459, 720, [0xcb, 0x05], [0xd0, 0x06]),
+    ] {
+        let mtu = 2 + 2 * raw_width;
+        let params = StreamParams::new(44_100, bits, true);
+        assert_eq!((params.n(), params.m()), (N, M));
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(
+            44_100,
+            bits,
+            LHDC_QUALITY_HIGH,
+            LHDC_FRAME_5MS,
+            mtu as u32,
+            LHDC_ENC_INTERVAL_10MS,
+            true,
+        )
+        .unwrap();
+        ctx.set_lossless_raw_enable(true).unwrap();
+        assert_eq!((ctx.lossless_status(), ctx.lossless_raw_enabled()), (1, 1));
+
+        // Use the known mixed-lane fixture at these same widths. With RAW
+        // enabled the one loud side makes the complete stereo frame RAW.
+        let noise = white_noise(1, N, bits, 0x4410_881b);
+        let source = gen(2, N, |i, ch| {
+            if i < N - M && ch == 0 {
+                noise[2 * i + ch]
+            } else {
+                ((i * (3 + 2 * ch)) % (29 + 4 * ch)) as i32 - 14 - 2 * ch as i32
+            }
+        });
+        let (raw_source, current) = source.split_at(2 * N);
+        let prefixes: [Vec<i32>; 2] =
+            std::array::from_fn(|ch| expected_prefix(&frame_ch(raw_source, N, 0, ch)[N - M..]));
+        assert!(prefixes.iter().all(|p| p.iter().any(|&v| v != 0)));
+        assert_ne!(prefixes[0], prefixes[1]);
+
+        for (f, (pcm, want_width, want_header, want_mode)) in [
+            (&zero[..], width, ll_header, Some(0)),
+            (raw_source, raw_width, raw_header, None),
+            (current, width, ll_header, Some(1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = pack_pcm(pcm, bits);
+            let mut out = vec![0xa5; mtu + 2 * GUARD];
+            let (mut bytes, mut frames) = (0, 0);
+            ctx.enc_process(
+                &input,
+                &mut out[GUARD..GUARD + mtu],
+                &mut bytes,
+                &mut frames,
+            )
+            .unwrap();
+            assert_eq!(
+                (bytes as usize, frames),
+                (2 + 2 * want_width, 1),
+                "S{bits} f{f}"
+            );
+            assert_eq!((ctx.lossless_status(), ctx.lossless_raw_enabled()), (1, 1));
+            let end = GUARD + bytes as usize;
+            assert!(out[..GUARD].iter().chain(&out[end..]).all(|&b| b == 0xa5));
+            let packet = &out[GUARD..end];
+            assert_eq!(packet[..2], want_header, "S{bits} f{f}");
+            let decoded = decode_packet(packet, 1, &params).unwrap();
+            let frame = &decoded[0];
+            assert_eq!(
+                (frame.header_len, frame.ch_len, frame.version),
+                (2, want_width, 1)
+            );
+            for (ch, lane) in frame.channels.iter().enumerate() {
+                let body = frame_ch(pcm, N, 0, ch);
+                assert_eq!(
+                    lane.pcm.as_deref(),
+                    Some(body.as_slice()),
+                    "S{bits} f{f} ch{ch}"
+                );
+                if let Some(expected_mode) = want_mode {
+                    assert!(
+                        matches!(lane.kind, ChannelKind::Lossless { lpc_mode, .. } if lpc_mode == expected_mode)
+                    );
+                    let block = lane.block.as_deref().unwrap();
+                    if expected_mode == 1 {
+                        assert_eq!(block.len(), M + N);
+                        assert_eq!(&block[..M], prefixes[ch]);
+                        assert_eq!(&block[M..], body);
+                    } else {
+                        assert_eq!(block, body);
+                    }
+                } else {
+                    assert_eq!(lane.kind, ChannelKind::Raw);
+                }
+            }
+            pipe.extend_from_slice(packet);
+            pipe.extend_from_slice(&input);
+        }
+    }
+
+    let script = r#"
+import math
+import sys
+from verify_spec_decode import (
+    decode_compressed_lossless_channel, decode_raw_channel, overlap_samples,
+    parse_outer_header, read_pcm_frame, unscramble_channel,
+)
+
+N, M, sr = 240, 96, 44100
+wire_and_pcm = sys.stdin.buffer.read()
+assert overlap_samples(sr, 50) == M
+s = []
+for i in range(M):
+    t = math.sin((math.pi / 2) * (i + 0.5) / M)
+    s.append(math.sin((math.pi / 2) * t * t))
+
+def prefix(tail):
+    result = []
+    for i, w in enumerate(s):
+        j = M - 1 - i
+        x = (w * w) * tail[i] - (w * s[j]) * tail[j]
+        result.append(int(math.copysign(math.floor(abs(x) + 0.5), x)))
+    return result
+
+off = 0
+for bits, comp, raw, comp_word, raw_word in (
+    (16, 306, 480, 0x0532, 0x05e0), (24, 459, 720, 0x05cb, 0x06d0),
+):
+    assert raw == N * (bits // 8)
+    previous = None
+    for f, (width, word) in enumerate(((comp, comp_word), (raw, raw_word), (comp, comp_word))):
+        size = 2 + 2 * width
+        frame = wire_and_pcm[off : off + size]
+        pcm = wire_and_pcm[off + size : off + size + 2 * raw]
+        off += size + 2 * raw
+        assert len(frame) == size and len(pcm) == 2 * raw
+        assert frame[:2] == word.to_bytes(2, "little")
+        assert parse_outer_header(frame, True, True, sr) == (2, width, 1)
+        body = read_pcm_frame(pcm, 0, N, bits)
+        for ch, expected in enumerate(body):
+            start = 2 + ch * width
+            data = unscramble_channel(frame[start : start + width])
+            if f == 1:
+                assert width == raw
+                assert decode_raw_channel(data, N, bits) == expected
+            else:
+                assert width != raw and data[0] >> 6 == (2 if f == 0 else 3)
+                assert decode_compressed_lossless_channel(data, N, M, bits) == expected
+                if f == 2:
+                    left, right = (prefix(lane[-M:]) for lane in previous)
+                    assert any(left) and any(right) and left != right
+                    assert decode_compressed_lossless_channel(data, N + M, 0, bits) == (left, right)[ch] + expected
+        if f == 1:
+            previous = body
+assert off == len(wire_and_pcm)
+"#;
+    let mut python = Command::new("python3")
+        .args(["-B", "-E", "-c"])
+        .arg(script)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools"))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run independent Python spec decoder");
+    python.stdin.take().unwrap().write_all(&pipe).unwrap();
+    let result = python.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
 fn python_decoder_reads_negotiated_96k_v2_header() {
     use lhdcv5::lhdc_api::LHDC_ENC_INTERVAL_20MS;
     use std::{io::Write, process::Stdio};
