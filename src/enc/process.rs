@@ -665,7 +665,7 @@ pub fn lhdc_enc_encode(
         if can_try_lossless {
             if let Some(ll) = ctx.lossless_enc.as_mut() {
                 ch_lossless[ch] = ll
-                    .encode_channel(ch, ch_pcm, &mut ch_words.as_mut_bytes()[..copy_len])
+                    .encode_channel_recover(ch, ch_pcm, &mut ch_words.as_mut_bytes()[..copy_len])
                     .is_ok();
             }
         } else if let Some(ll) = ctx.lossless_enc.as_mut() {
