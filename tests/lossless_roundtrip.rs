@@ -1003,6 +1003,123 @@ fn packet_repeated_lossless_setting_keeps_exact_target() {
     assert_eq!(ctx.lossless_status(), 0);
 }
 
+// Compare changing the next packet's profile before and after the current packet flushes.
+fn enable_transition(
+    params: StreamParams,
+    partial: bool,
+    change: impl Fn(&mut Context),
+) -> (u32, u32, Vec<u8>, Vec<u8>) {
+    let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+    let (sr, bits) = (params.sr, params.bps);
+    ctx.init_encoder_ex(sr, bits, LHDC_QUALITY_AUTO, LHDC_FRAME_5MS, 4096, 10, false)
+        .unwrap();
+    let encode = |ctx: &mut Context, sample: i32| {
+        let pcm = pack_pcm(&[sample, -sample].repeat(params.n()), bits);
+        let mut out = [0; 4096];
+        let (mut bytes, mut frames) = (0, 0);
+        ctx.enc_process(&pcm, &mut out, &mut bytes, &mut frames)
+            .unwrap();
+        assert_eq!(frames, if bytes == 0 { 0 } else { 2 });
+        out[..bytes as usize].to_vec()
+    };
+
+    assert!(encode(&mut ctx, 11).is_empty());
+    if partial {
+        change(&mut ctx);
+    }
+    let old = encode(&mut ctx, 13);
+    assert_eq!(old.len(), if sr == 44_100 { 548 } else { 504 });
+    assert_eq!(ctx.lossless_status(), 0);
+    if !partial {
+        change(&mut ctx);
+    }
+    assert!(encode(&mut ctx, 17).is_empty());
+    let wire = encode(&mut ctx, 19);
+    (ctx.last_bitrate(), ctx.lossless_status(), old, wire)
+}
+
+#[test]
+fn pending_enable_uses_the_new_bitrate_table() {
+    for (sr, bits, high, size) in [
+        (44_100, 16, 900_000, 614),
+        (44_100, 24, 1_350_000, 920),
+        (48_000, 24, 1_350_000, 844),
+        (96_000, 24, 2_700_000, 1688),
+    ] {
+        let params = StreamParams::new(sr, bits, false);
+        for requested in [high - 1, high, high + 150_000] {
+            let set_rate = |ctx: &mut Context| {
+                ctx.set_lossless_enable(true).unwrap();
+                ctx.set_min_bitrate_inx(4).unwrap();
+                assert_eq!(ctx.set_bitrate_bps(requested).unwrap(), requested);
+                if requested > high {
+                    ctx.set_max_bitrate_inx(LHDC_QUALITY_HIGH).unwrap();
+                    let capacity = size * if sr == 44_100 { 1470 } else { 1600 };
+                    ctx.set_lossless_raw_enable(true).unwrap();
+                    assert!(ctx.adjust_bitrate_with_capacity(0, capacity).is_err());
+                    ctx.set_lossless_raw_enable(false).unwrap();
+                    ctx.adjust_bitrate_with_capacity(0, capacity).unwrap();
+                }
+                assert_eq!(
+                    ctx.get_target_bitrate_inx(ctx.last_bitrate()).unwrap(),
+                    LHDC_QUALITY_HIGH
+                );
+            };
+            let actual = enable_transition(params, true, set_rate);
+            assert_eq!(actual, enable_transition(params, false, set_rate));
+            let (kbps, mode, _, wire) = actual;
+            // The status must distinguish HIGH-1 from HIGH even when kbps rounds up.
+            assert_eq!((kbps, mode), (high / 1000, u32::from(requested >= high)));
+            assert_eq!(wire.len(), 2 * size as usize);
+            for (frame, sample) in decode_packet(&wire, 2, &params)
+                .unwrap()
+                .iter()
+                .zip([17, 19])
+            {
+                if mode == 0 {
+                    assert!(frame.all_lossy());
+                } else {
+                    for (ch, value) in frame.channels.iter().zip([sample, -sample]) {
+                        assert_eq!(ch.pcm.as_ref().unwrap(), &vec![value; params.n()]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn canceling_a_pending_enable_drops_the_manual_promotion() {
+    for (bits, high) in [(16, 900_000), (24, 1_350_000), (24, 2_100_000)] {
+        let params = StreamParams::new(44_100, bits, false);
+        for reenable in [false, true] {
+            let run = |partial| {
+                enable_transition(params, partial, |ctx| {
+                    if partial {
+                        ctx.set_lossless_enable(true).unwrap();
+                    }
+                    ctx.set_bitrate_bps(high).unwrap();
+                    if partial {
+                        ctx.set_lossless_enable(false).unwrap();
+                    }
+                    // Enabling alone in AUTO must not revive the canceled promotion.
+                    if reenable {
+                        ctx.set_lossless_enable(true).unwrap();
+                    }
+                })
+            };
+            let actual = run(true);
+            assert_eq!(actual, run(false));
+            let (kbps, mode, _, wire) = actual;
+            assert_eq!((kbps, mode), ((high / 1000).min(1400), 0));
+            assert!(decode_packet(&wire, 2, &params)
+                .unwrap()
+                .iter()
+                .all(|f| f.all_lossy()));
+        }
+    }
+}
+
 #[test]
 fn auto_lossless_request_keeps_intermediate_lossy_packets() {
     for bits in [16, 24] {

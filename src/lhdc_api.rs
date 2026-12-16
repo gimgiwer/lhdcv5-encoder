@@ -163,7 +163,7 @@ impl Context {
     }
 
     pub fn get_target_bitrate_inx(&self, bitrate_kbps: u32) -> Result<u32> {
-        let bitrate_table = &self.enc.bitrate_table;
+        let bitrate_table = self.enc.target_table();
         if bitrate_kbps > bitrate_table[bitrate_table.len() - 1] {
             return Err(Error::InvalidInputParam);
         }
@@ -210,7 +210,7 @@ impl Context {
                     }
                 }
                 lhdcv5_encoder_set_target_bitrate_inx(&mut self.enc, upd_bitrate_inx)?;
-                if bitrate_inx != LHDC_QUALITY_AUTO && self.enc.lhdc_enc.lossless_enable {
+                if bitrate_inx != LHDC_QUALITY_AUTO {
                     self.enc
                         .apply_or_defer_lossless_on(upd_bitrate_inx >= LHDC_QUALITY_HIGH);
                 }

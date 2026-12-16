@@ -475,13 +475,13 @@ impl Parameters {
         self.lhdc_enc.lossless_on = lless_on;
         self.lhdc_enc.lossless_raw = false;
         self.lhdc_enc.host_mtu = mtu;
+        self.pending_lossless_enable = None;
         if bitrate_inx == LHDC_ENC_IN_QUALITY_AUTO {
             self.last_bitrate = self
                 .last_bitrate
                 .min(self.bitrate_table[self.auto_ceiling() as usize]);
         }
         self.target_bitrate_bps = self.last_bitrate * 1000;
-        self.pending_lossless_enable = None;
         self.pending_lossless_on = None;
         self.pending_lossless_raw = None;
         lhdc_enc_init(
@@ -511,6 +511,20 @@ impl Parameters {
         Ok(())
     }
 
+    fn enabling_lossless(&self) -> bool {
+        self.pending_lossless_enable == Some(true)
+            && is_lossless_supported(self.sample_rate, self.bits_per_sample)
+    }
+
+    // Choose rates for the next packet without changing the current packet's header.
+    pub(super) fn target_table(&self) -> &'static [u32] {
+        if self.enabling_lossless() {
+            select_bitrate_table(self.sample_rate, self.bits_per_sample, true)
+        } else {
+            self.bitrate_table
+        }
+    }
+
     pub(super) fn auto_ceiling(&self) -> u32 {
         self.ceiling_for_bytes(u64::from(self.host_mtu_size))
             .unwrap_or(self.min_bitrate_inx)
@@ -524,7 +538,7 @@ impl Parameters {
         let tier = self
             .ceiling_for_bytes(bytes)
             .ok_or(Error::InvalidInputParam)?;
-        let nominal = self.bitrate_table[tier as usize] * 1000;
+        let nominal = self.target_table()[tier as usize] * 1000;
         if tier == self.max_bitrate_inx {
             return Ok(nominal);
         }
@@ -537,11 +551,12 @@ impl Parameters {
 
     fn ceiling_for_bytes(&self, budget: u64) -> Option<u32> {
         let limit = budget.min(u64::from(self.host_mtu_size));
+        let table = self.target_table();
         // The link must fit the whole nominal frame, even when compression fails.
         (self.min_bitrate_inx..=self.max_bitrate_inx)
             .rev()
             .find(|&index| {
-                let bps = self.bitrate_table[index as usize] * 1000;
+                let bps = table[index as usize] * 1000;
                 let bytes = channel_payload_bytes(
                     2,
                     self.sample_rate as i32,
@@ -607,6 +622,10 @@ impl Parameters {
     }
 
     pub fn apply_or_defer_lossless_on(&mut self, on: bool) {
+        if self.enabling_lossless() {
+            self.pending_lossless_on = Some(on);
+            return;
+        }
         let allow = on && self.lhdc_enc.lossless_enable;
         if !self.lhdc_enc.lossless_enable || self.input_cbuf.is_empty() {
             let prev = self.lhdc_enc.lossless_on;
@@ -624,6 +643,12 @@ impl Parameters {
     }
 
     pub fn set_lossless_enable(&mut self, enabled: bool) -> Result<()> {
+        if !enabled && self.enabling_lossless() {
+            // Cancel the mode request and restore the original bitrate bounds.
+            self.pending_lossless_enable = None;
+            lhdcv5_encoder_set_bitrate_bps(self, self.target_bitrate_bps)?;
+            return Ok(());
+        }
         let changed = self.abr.is_lless_enabled != u32::from(enabled);
         if !self.input_cbuf.is_empty() {
             // Capability also selects the header at 96 kHz, even for lossy frames.
@@ -648,6 +673,11 @@ impl Parameters {
         self.bitrate_table = select_bitrate_table(self.sample_rate, self.bits_per_sample, active);
         self.abr.reset_counters();
 
+        if active && self.pending_lossless_on.is_some() {
+            // A later setter already chose an exact target in the new table.
+            self.set_lossless_on(next_lossless);
+            return Ok(());
+        }
         if !active {
             self.set_lossless_on(false);
             self.abr.is_lless_raw = 0;
@@ -717,7 +747,7 @@ impl Parameters {
             }
         } else if self.quality_status == LHDC_ENC_IN_QUALITY_AUTO {
             let ceiling = self.auto_ceiling();
-            if self.target_bitrate_bps > self.bitrate_table[ceiling as usize] * 1000 {
+            if self.target_bitrate_bps > self.target_table()[ceiling as usize] * 1000 {
                 lhdcv5_encoder_set_target_bitrate_inx(self, ceiling)?;
                 self.abr.reset_counters();
                 if ceiling < LHDC_ENC_IN_QUALITY_HIGH {
@@ -752,7 +782,7 @@ pub fn lhdcv5_encoder_set_target_bitrate_inx(
         error!("Input parameter is invalid ({bitrate_inx})!");
         return Err(Error::InvalidInputParam);
     }
-    let target_bitrate = lhdcv5_encoder_get_bitrate(bitrate_inx, lhdc.bitrate_table)?;
+    let target_bitrate = lhdcv5_encoder_get_bitrate(bitrate_inx, lhdc.target_table())?;
     let target_bps = target_bitrate * 1000;
     if bitrate_inx < LHDC_ENC_IN_QUALITY_HIGH && lhdc.pending_lossless_on == Some(true) {
         lhdc.apply_or_defer_lossless_on(false);
@@ -773,8 +803,9 @@ pub fn lhdcv5_encoder_set_bitrate_bps(lhdc: &mut Parameters, bitrate_bps: u32) -
     if bitrate_bps == 0 {
         return Err(Error::InvalidInputParam);
     }
-    let min_bps = lhdc.bitrate_table[lhdc.min_bitrate_inx as usize].saturating_mul(1000);
-    let max_bps = lhdc.bitrate_table[lhdc.max_bitrate_inx as usize].saturating_mul(1000);
+    let table = lhdc.target_table();
+    let min_bps = table[lhdc.min_bitrate_inx as usize].saturating_mul(1000);
+    let max_bps = table[lhdc.max_bitrate_inx as usize].saturating_mul(1000);
     let clamped_bps = bitrate_bps.clamp(min_bps, max_bps);
     let clamped_kbps = clamped_bps.saturating_add(500) / 1000;
 
@@ -784,11 +815,8 @@ pub fn lhdcv5_encoder_set_bitrate_bps(lhdc: &mut Parameters, bitrate_bps: u32) -
         lhdc.update_frame_info = true;
     }
 
-    let lless_min_bps = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_HIGH as usize].saturating_mul(1000);
-    let want_lless = lhdc.abr.is_lless_enabled == 1
-        && lhdc.lhdc_enc.lossless_enable
-        && clamped_bps >= lless_min_bps;
-    lhdc.apply_or_defer_lossless_on(want_lless);
+    let lless_min_bps = table[LHDC_ENC_IN_QUALITY_HIGH as usize].saturating_mul(1000);
+    lhdc.apply_or_defer_lossless_on(clamped_bps >= lless_min_bps);
     Ok(clamped_bps)
 }
 
@@ -808,7 +836,8 @@ pub fn lhdcv5_encoder_set_max_bitrate_inx(
             // savitech: for downgrade target bitrate limited by max bitrate
             lhdc.quality_status = lhdc.max_bitrate_inx;
         }
-        let upd_max_bitrate = lhdcv5_encoder_get_bitrate(lhdc.max_bitrate_inx, lhdc.bitrate_table)?;
+        let upd_max_bitrate =
+            lhdcv5_encoder_get_bitrate(lhdc.max_bitrate_inx, lhdc.target_table())?;
         let upd_max_bps = upd_max_bitrate.saturating_mul(1000);
         info!(
             "set_max_bitrate: current bitrate ({}) vs. upd_max_bitrate ({})",
@@ -821,8 +850,7 @@ pub fn lhdcv5_encoder_set_max_bitrate_inx(
             let next_lossless = lhdc
                 .pending_lossless_on
                 .unwrap_or(lhdc.lhdc_enc.lossless_on);
-            let want_lless = lhdc.lhdc_enc.lossless_enable
-                && (lhdc.quality_status != LHDC_ENC_IN_QUALITY_AUTO || next_lossless)
+            let want_lless = (lhdc.quality_status != LHDC_ENC_IN_QUALITY_AUTO || next_lossless)
                 && max_bitrate_inx >= LHDC_ENC_IN_QUALITY_HIGH;
             lhdc.apply_or_defer_lossless_on(want_lless);
         }
@@ -1077,7 +1105,7 @@ pub(super) fn adjust_with_capacity(
     capacity_bps: u32,
 ) -> Result<()> {
     if lhdc.quality_status != LHDC_ENC_IN_QUALITY_AUTO
-        || (lhdc.lhdc_enc.lossless_enable
+        || ((lhdc.lhdc_enc.lossless_enable || lhdc.enabling_lossless())
             && (lhdc.lhdc_enc.lossless_raw || lhdc.pending_lossless_raw == Some(true)))
         || lhdc.sample_rate == 0
         || lhdc.samples_per_frame == 0
@@ -1097,7 +1125,7 @@ pub(super) fn adjust_with_capacity(
         .ceiling_for_bytes(budget)
         .filter(|&i| i >= LHDC_ENC_IN_QUALITY_HIGH);
     if let Some(ceiling) = ceiling.filter(|_| lhdc.pending_lossless_on != Some(false)) {
-        if lhdc.target_bitrate_bps > lhdc.bitrate_table[ceiling as usize] * 1000 {
+        if lhdc.target_bitrate_bps > lhdc.target_table()[ceiling as usize] * 1000 {
             lhdcv5_encoder_set_target_bitrate_inx(lhdc, ceiling)?;
             lhdc.abr.reset_vbr_up_counters();
             lhdc.abr.reset_vbr_dn_counters();
@@ -1125,9 +1153,7 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
     let low = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_LOW as usize] * 1000;
     let current = lhdc.target_bitrate_bps;
     let step = 16 * lhdc.sample_rate / lhdc.samples_per_frame;
-    let promotion = lhdc
-        .lhdc_enc
-        .lossless_enable
+    let promotion = (lhdc.lhdc_enc.lossless_enable || lhdc.enabling_lossless())
         .then(|| lhdc.auto_ceiling())
         .filter(|&ceiling| ceiling >= LHDC_ENC_IN_QUALITY_HIGH);
     let hybrid_sample_rate = matches!(lhdc.sample_rate, 48000 | 96000);
@@ -1144,7 +1170,7 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
         limit.min(current.max(low))
     } else if promotion.is_some() {
         // Leave HIGH for lossless even if the budget fits it on an isolated tick.
-        let high = lhdc.bitrate_table[LHDC_ENC_IN_QUALITY_HIGH as usize] * 1000;
+        let high = lhdc.target_table()[LHDC_ENC_IN_QUALITY_HIGH as usize] * 1000;
         limit.min(((high / step - 1) * step).max(minimum))
     } else {
         limit
