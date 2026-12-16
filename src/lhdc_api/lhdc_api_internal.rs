@@ -1178,6 +1178,14 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
     } else {
         limit
     };
+    let has_headroom = |bps| {
+        if budget.is_some() {
+            // Different nominal rates can still produce identical on-wire frame lengths.
+            bps / step < limit / step
+        } else {
+            bps < limit
+        }
+    };
     let mut target = current.min(limit);
     let abr = &mut lhdc.abr;
     let backlog = abr.observe_backlog(queue_len, ABR_DOWN_QUEUE_LENGTH_THRESHOLD + 1);
@@ -1226,7 +1234,7 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
         lhdc.apply_or_defer_lossless_on(true);
         return Ok(());
     }
-    if queue_len == 0 && current < limit {
+    if queue_len == 0 && has_headroom(current) {
         let (wait, next) = if budget.is_some() {
             // Allow one payload step of jitter, but never jump to an isolated high estimate.
             let previous = abr.previous_capacity_limit.unwrap_or(current);
@@ -1272,7 +1280,7 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
             abr.up_bitrate_cnt = 0;
         }
     }
-    abr.up_bitrate_cnt = if queue_len == 0 && (target < limit || waiting) {
+    abr.up_bitrate_cnt = if queue_len == 0 && (has_headroom(target) || waiting) {
         abr.up_bitrate_cnt + 1
     } else {
         0

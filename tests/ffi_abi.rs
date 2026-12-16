@@ -1772,6 +1772,100 @@ fn ffi_capacity_auto_tracks_every_lossy_frame_size() {
 }
 
 #[test]
+fn ffi_capacity_recovery_needs_room_for_a_complete_channel_pair() {
+    for (sr, pair_bps) in [(44_100, 2940), (48_000, 3200)] {
+        let baseline = 2 + 2 * (899_999 / pair_bps);
+        let faster = 2 + 2 * (1_100_000 / pair_bps);
+        let exact_budget = |bytes| bytes * (pair_bps / 2);
+        for packet_frames in [1, 2] {
+            for prior_ticks in [100, 145, 299] {
+                for add_pair in [false, true] {
+                    let g = HandleGuard::new();
+                    let handle = g.as_ptr();
+                    let pcm = [0u8; 960];
+                    let mut out = [0; 1536];
+                    // SAFETY: The guard owns the handle; PCM and output buffers are disjoint.
+                    unsafe {
+                        assert_eq!(
+                            lhdcv5BT_init_encoder(
+                                handle,
+                                sr,
+                                16,
+                                LHDC_QUALITY_AUTO,
+                                768 * packet_frames,
+                                10,
+                                0,
+                            ),
+                            LHDC_FRET_SUCCESS
+                        );
+                        assert_eq!(lhdcv5BT_set_bitrate_bps(handle, 899_999), LHDC_FRET_SUCCESS);
+                        let mut nominal = 0;
+                        assert_eq!(
+                            lhdcv5BT_get_bitrate(handle, &mut nominal),
+                            LHDC_FRET_SUCCESS
+                        );
+                        assert_eq!(nominal, 900);
+
+                        let mut tick = |budget| {
+                            assert_eq!(
+                                lhdcv5BT_adjust_bitrate_with_capacity(handle, 0, budget),
+                                LHDC_FRET_SUCCESS
+                            );
+                            let (mut bytes, mut count) = (0, 0);
+                            for frame in 1..=packet_frames {
+                                assert_eq!(
+                                    lhdcv5BT_encode(
+                                        handle,
+                                        pcm.as_ptr().cast(),
+                                        pcm.len() as u32,
+                                        out.as_mut_ptr(),
+                                        out.len() as u32,
+                                        &mut bytes,
+                                        &mut count,
+                                    ),
+                                    LHDC_FRET_SUCCESS
+                                );
+                                if frame < packet_frames {
+                                    assert_eq!((bytes, count), (0, 0));
+                                }
+                            }
+                            assert_eq!(count, packet_frames);
+                            assert_eq!(bytes % count, 0);
+                            let width = bytes / count;
+                            assert_eq!(
+                                width as usize,
+                                2 + 2 * (u16::from_le_bytes([out[0], out[1]]) as usize & 1023)
+                            );
+                            assert!(exact_budget(width) <= budget);
+                            width
+                        };
+
+                        let prior_budget = exact_budget(baseline + 2 * u32::from(add_pair));
+                        for i in 0..prior_ticks {
+                            // Stay within the same complete-byte-pair budget despite jitter.
+                            assert_eq!(tick(prior_budget + i * 37 % pair_bps), baseline);
+                        }
+                        let high_budget = exact_budget(faster);
+                        assert_eq!(tick(high_budget), baseline);
+                        assert_eq!(
+                            tick(high_budget),
+                            if add_pair { faster } else { baseline },
+                            "{sr} Hz, {packet_frames} frames, {prior_ticks} prior reports"
+                        );
+                        // A short optimistic excursion must not consume a full recovery window.
+                        assert_eq!(tick(exact_budget(baseline)), baseline);
+                        for _ in 0..100 {
+                            assert_eq!(tick(high_budget), baseline);
+                        }
+                        assert_eq!(tick(high_budget), faster);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ffi_lossless_packets_fill_the_maximum_mtu() {
     let g = HandleGuard::new();
     let params = StreamParams::new(96_000, 24, false);
