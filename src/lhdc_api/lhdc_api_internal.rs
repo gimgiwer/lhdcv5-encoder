@@ -810,8 +810,11 @@ pub fn lhdcv5_encoder_set_max_bitrate_inx(
             // savitech: for downgrade target bitrate limited by max bitrate
             let max_bitrate_inx = lhdc.max_bitrate_inx;
             lhdcv5_encoder_set_target_bitrate_inx(lhdc, max_bitrate_inx)?;
+            let next_lossless = lhdc
+                .pending_lossless_on
+                .unwrap_or(lhdc.lhdc_enc.lossless_on);
             let want_lless = lhdc.lhdc_enc.lossless_enable
-                && (lhdc.quality_status != LHDC_ENC_IN_QUALITY_AUTO || lhdc.abr.is_lless_on == 1)
+                && (lhdc.quality_status != LHDC_ENC_IN_QUALITY_AUTO || next_lossless)
                 && max_bitrate_inx >= LHDC_ENC_IN_QUALITY_HIGH;
             lhdc.apply_or_defer_lossless_on(want_lless);
         }

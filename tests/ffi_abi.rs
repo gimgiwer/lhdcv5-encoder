@@ -1725,6 +1725,107 @@ fn ffi_lossless_packets_fill_the_maximum_mtu() {
 }
 
 #[test]
+fn ffi_max_bitrate_preserves_admitted_lossless_promotion() {
+    for (bits, high_bps, high_bytes) in [(16, 900_000, 614), (24, 1_350_000, 920)] {
+        let params = StreamParams::new(44_100, bits, false);
+        for partial in [false, true] {
+            for max in [None, Some(LHDC_QUALITY_HIGH), Some(LHDC_QUALITY_LOW)] {
+                let g = HandleGuard::new();
+                // SAFETY: The guard owns the handle. The PCM and packet buffers are disjoint.
+                unsafe {
+                    assert_eq!(
+                        lhdcv5BT_init_encoder(
+                            g.as_ptr(),
+                            44_100,
+                            bits,
+                            LHDC_QUALITY_AUTO,
+                            2048,
+                            10,
+                            1
+                        ),
+                        LHDC_FRET_SUCCESS
+                    );
+                    let samples = |i| [32 + i, -51 - 2 * i];
+                    let encode = |i, out: &mut [u8]| {
+                        let pcm = pack_pcm(&samples(i).repeat(240), bits);
+                        let (mut bytes, mut frames) = (0, 0);
+                        assert_eq!(
+                            lhdcv5BT_encode(
+                                g.as_ptr(),
+                                pcm.as_ptr().cast(),
+                                pcm.len() as u32,
+                                out.as_mut_ptr(),
+                                out.len() as u32,
+                                &mut bytes,
+                                &mut frames
+                            ),
+                            LHDC_FRET_SUCCESS
+                        );
+                        (bytes, frames)
+                    };
+                    let lossless_status = || {
+                        let mut active = 99;
+                        assert_eq!(
+                            lhdcv5BT_get_lossless_status(g.as_ptr(), &mut active),
+                            LHDC_FRET_SUCCESS
+                        );
+                        active
+                    };
+                    let mut out = [0; 2048];
+                    if partial {
+                        assert_eq!(encode(0, &mut out), (0, 0));
+                    }
+                    assert_eq!(
+                        lhdcv5BT_set_bitrate_bps(g.as_ptr(), high_bps + 150_000),
+                        LHDC_FRET_SUCCESS
+                    );
+                    if let Some(max) = max {
+                        assert_eq!(lhdcv5BT_set_max_bitrate(g.as_ptr(), max), LHDC_FRET_SUCCESS);
+                    }
+                    // Capacity includes each frame header; 240 samples at 44.1 kHz.
+                    let capacity = high_bytes * 1470;
+                    assert_eq!(
+                        lhdcv5BT_adjust_bitrate_with_capacity(g.as_ptr(), 0, capacity),
+                        LHDC_FRET_SUCCESS
+                    );
+                    if partial {
+                        assert_eq!(encode(1, &mut out), (548, 2));
+                        assert_eq!(lossless_status(), 0);
+                        assert!(decode_packet(&out[..548], 2, &params)
+                            .unwrap()
+                            .iter()
+                            .all(|f| f.ch_len == 136 && f.all_lossy()));
+                    }
+                    let promotes = max != Some(LHDC_QUALITY_LOW);
+                    let frame_bytes = if promotes { high_bytes } else { 274 };
+                    assert_eq!(encode(2, &mut out), (0, 0));
+                    let actual = encode(3, &mut out);
+                    assert_eq!(
+                        actual,
+                        (2 * frame_bytes, 2),
+                        "{bits} bits, partial={partial}, {max:?}"
+                    );
+                    assert_eq!(lossless_status(), u32::from(promotes));
+                    let decoded = decode_packet(&out[..actual.0 as usize], 2, &params).unwrap();
+                    for (i, frame) in decoded.into_iter().enumerate() {
+                        assert_eq!(frame.ch_len * 2 + 2, frame_bytes as usize);
+                        if promotes {
+                            for (channel, sample) in
+                                frame.channels.iter().zip(samples(2 + i as i32))
+                            {
+                                assert_eq!(channel.pcm.as_deref(), Some(&[sample; 240][..]));
+                            }
+                        } else {
+                            assert!(frame.all_lossy());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ffi_set_bitrate_bps_granularity_headers_and_clamping() {
     unsafe {
         assert_eq!(
