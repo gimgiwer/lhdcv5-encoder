@@ -26,7 +26,6 @@ fn copybox<T: Copy>(v: T, count: usize) -> Box<[T]> {
     std::iter::repeat_n(v, count).collect()
 }
 
-const MAX_QUEUE_FRAMES: usize = 4;
 const MAX_ENC_FRAME_SAMPLE: usize = 960;
 type SampleFrequency = u32;
 const LHDC_ENC_IN_SR_192000HZ: SampleFrequency = 192000;
@@ -274,7 +273,7 @@ impl Parameters {
             host_mtu_size: LHDC_ENC_IN_MTU_2MBPS,
             encode_interval: LHDC_ENC_IN_INTERVAL_20MS,
             lhdc_enc,
-            input_cbuf: CircularBuffer::new(MAX_QUEUE_FRAMES * MAX_ENC_FRAME_SAMPLE * ch_num),
+            input_cbuf: CircularBuffer::new(LHDC_ENC_IN_MTU_MAX as usize),
             enc_in_buf: copybox(0, MAX_ENC_FRAME_SAMPLE * ch_num),
             enc_out_buf: copybox(0, MAX_ENC_FRAME_SAMPLE * ch_num),
             // Intended to be initialized later, were default zero initialized in original codebase

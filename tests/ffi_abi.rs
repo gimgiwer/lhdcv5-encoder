@@ -1643,6 +1643,88 @@ fn ffi_capacity_auto_tracks_every_lossy_frame_size() {
 }
 
 #[test]
+fn ffi_lossless_packets_fill_the_maximum_mtu() {
+    let g = HandleGuard::new();
+    let params = StreamParams::new(96_000, 24, false);
+    let mut out = [0; 8192];
+    // SAFETY: The guard owns the handle; the input and output slices are disjoint.
+    unsafe {
+        assert_eq!(
+            lhdcv5BT_init_encoder(g.as_ptr(), 96_000, 24, LHDC_QUALITY_HIGH5, 8192, 20, 1),
+            LHDC_FRET_SUCCESS
+        );
+        let encode = |pcm: &[u8], out: &mut [u8]| {
+            let (mut bytes, mut frames) = (777, 777);
+            let status = lhdcv5BT_encode(
+                g.as_ptr(),
+                pcm.as_ptr().cast(),
+                pcm.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut bytes,
+                &mut frames,
+            );
+            (status, bytes, frames)
+        };
+        for (i, (bps, frame_bytes, frames)) in [
+            (4_092_800, 2560, 3),
+            (4_096_000, 2562, 3),
+            (4_200_000, 2626, 3),
+            (3_273_600, 2048, 4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(lhdcv5BT_set_bitrate_bps(g.as_ptr(), bps), LHDC_FRET_SUCCESS);
+            let packet_bytes = frame_bytes * frames;
+            let samples = |f| {
+                let left = 17 + i as i32 * 10 + f as i32;
+                [left, -left - 3]
+            };
+            for f in 0..frames {
+                let pcm = pack_pcm(&samples(f).repeat(480), 24);
+                let (bytes, count) = if f + 1 == frames {
+                    assert_eq!(
+                        lhdcv5BT_set_current_mtu(g.as_ptr(), 8193),
+                        LHDC_FRET_INVALID_INPUT_PARAM
+                    );
+                    out.fill(0xa5);
+                    assert_eq!(
+                        encode(&pcm, &mut out[..packet_bytes as usize - 1]),
+                        (LHDC_FRET_BUF_NOT_ENOUGH, 0, 0)
+                    );
+                    assert!(out.iter().all(|&byte| byte == 0xa5));
+                    (packet_bytes, frames)
+                } else {
+                    (0, 0)
+                };
+                assert_eq!(
+                    encode(&pcm, &mut out),
+                    (LHDC_FRET_SUCCESS, bytes, count),
+                    "{bps} bps, frame {f}, packet {packet_bytes} bytes"
+                );
+            }
+            let decoded =
+                decode_packet(&out[..packet_bytes as usize], frames as usize, &params).unwrap();
+            for (f, frame) in decoded.iter().enumerate() {
+                assert_eq!(frame.ch_len * 2 + 2, frame_bytes as usize);
+                for (channel, sample) in frame.channels.iter().zip(samples(f as u32)) {
+                    assert_eq!(channel.pcm.as_deref(), Some(&[sample; 480][..]));
+                }
+            }
+        }
+        assert_eq!(
+            lhdcv5BT_set_bitrate(g.as_ptr(), LHDC_QUALITY_AUTO),
+            LHDC_FRET_SUCCESS
+        );
+        assert_eq!(lhdcv5BT_set_current_mtu(g.as_ptr(), 300), LHDC_FRET_SUCCESS);
+        let pcm = pack_pcm(&[0; 960], 24);
+        assert_eq!(encode(&pcm, &mut out[..300]), (LHDC_FRET_SUCCESS, 252, 1));
+        assert!(decode_packet(&out[..252], 1, &params).unwrap()[0].all_lossy());
+    }
+}
+
+#[test]
 fn ffi_set_bitrate_bps_granularity_headers_and_clamping() {
     unsafe {
         assert_eq!(
