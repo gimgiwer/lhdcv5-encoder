@@ -165,6 +165,10 @@ class RangeDecoder:
         self.br.bitpos -= rewind_bytes * 8
 
 
+def signed_i32(value: int) -> int:
+    return ((value + 0x8000_0000) & 0xFFFF_FFFF) - 0x8000_0000
+
+
 def decode_compressed_lossless_channel(
     ch_bytes: bytes, n_samples: int, overlap_len: int, bps: int
 ) -> list[int] | None:
@@ -226,9 +230,13 @@ def decode_compressed_lossless_channel(
     x = list(warmup) + [0] * num_res
     for j in range(num_res):
         zz = (q_vals[j] << k_rice) | lsbs[j]
+        if zz > 0xFFFF_FFFF:
+            raise ValueError(f"residual {j}: zigzag value exceeds u32")
         res = (zz >> 1) ^ -(zz & 1)
-        pred = sum(q_lpc[i] * x[j + i] for i in range(order)) >> lpc_shift
-        x[order + j] = pred + res
+        acc = sum(q_lpc[i] * x[j + i] for i in range(order))
+        # Wrap before the arithmetic shift and again when adding the residual.
+        pred = signed_i32(acc) >> lpc_shift
+        x[order + j] = signed_i32(pred + res)
 
     return x[overlap_len:] if lpc_mode == 1 else x
 

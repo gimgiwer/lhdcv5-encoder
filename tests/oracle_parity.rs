@@ -468,6 +468,112 @@ fn python_decoder_checks_native_raw_sample_geometry() {
 }
 
 #[test]
+fn python_decoder_wraps_lpc_sum_and_residual() {
+    use lhdcv5::lhdc_enc::lossless::{
+        arith::encode_quotients,
+        dataout::pack_lossless_channel,
+        lpc::{residuals, QuantLpc},
+    };
+
+    let tmp = TempDir::new("lhdcv5_lpc_wrap");
+    let write_vector = |id: usize, channel: &[u8; 656], output: &[i32]| {
+        let mut wire = (0x400u16 | 656).to_le_bytes().to_vec();
+        wire.extend_from_slice(channel);
+        wire.extend_from_slice(channel);
+        let pcm = gen(1, 240, |i, _| output[i]);
+        std::fs::write(tmp.0.join(format!("{id}.bin")), wire).unwrap();
+        std::fs::write(tmp.0.join(format!("{id}.pcm")), pack_pcm(&pcm, 24)).unwrap();
+    };
+    let mut entries = Vec::new();
+    // Pack known predictors so the boundary cases don't depend on LPC fitting.
+    let mut append = |mode: u8, lpc: &QuantLpc, block: &[i32], n: usize, expected: u32| {
+        let mut zz = vec![0; block.len() - lpc.order];
+        residuals(block, lpc, &mut zz);
+        assert_eq!(zz[n - lpc.order], expected);
+        let mut arith = [0; 656];
+        let len = encode_quotients(&zz, 0, &mut arith).unwrap();
+        let mut channel = [0; 656];
+        pack_lossless_channel(mode, lpc, &arith[..len], 0, &zz, block, 24, &mut channel).unwrap();
+        let id = entries.len();
+        write_vector(id, &channel, &block[block.len() - 240..]);
+        entries.push(format!(
+            r#"{{"mode":"lpc{mode}","signal":"case{id}","sr":48000,"bits":24,
+                "lossless_status":true,"lossless_raw":false,"frame_sizes":[1314],
+                "encoded_file":"{id}.bin","pcm_file":"{id}.pcm"}}"#
+        ));
+    };
+
+    // First predictor sums: i32::MAX, MAX+1, MIN, MIN-1.
+    let lpc = QuantLpc {
+        order: 5,
+        shift: 8,
+        q: [255, 1, 1, 0, 0, 0, 0, 0],
+    };
+    for (a, b, expected) in [
+        (8_388_607, 255, 16_777_213),
+        (8_388_607, 256, 16_777_216),
+        (-8_388_608, 0, 16_777_216),
+        (-8_388_608, -1, 16_777_213),
+    ] {
+        let mut block = [0; 240];
+        block[..3].copy_from_slice(&[a, a, b]);
+        append(0, &lpc, &block, 5, expected);
+    }
+
+    // At shift zero the residual addition can itself overflow in either direction.
+    let lpc = QuantLpc { shift: 0, ..lpc };
+    for (b, sample, expected) in [(256, 0, u32::MAX), (255, -2, u32::MAX - 1)] {
+        let mut block = [0; 240];
+        block[..3].copy_from_slice(&[8_388_607, 8_388_607, b]);
+        block[5] = sample;
+        append(0, &lpc, &block, 5, expected);
+    }
+
+    // A wrap at sample 88 affects later PCM even though the decoder drops the prefix.
+    let lpc = QuantLpc {
+        order: 8,
+        shift: 7,
+        q: [30, -33, -73, -30, 36, 54, 20, 44],
+    };
+    for (hi, lo, expected) in [
+        (8_388_607, -8_388_608, 30_581_004),
+        (-8_388_608, 8_388_607, 30_580_999),
+    ] {
+        let mut history = [0; 96];
+        history[80..88].copy_from_slice(&[hi, lo, lo, lo, hi, hi, lo, hi]);
+        let mut block = [0; 336];
+        block[..96].copy_from_slice(&expected_prefix(&history));
+        append(1, &lpc, &block, 88, expected);
+    }
+
+    let manifest = format!(
+        r#"{{"frame_duration_0p1ms":50,"samples_per_frame_per_ch":240,"vectors":[{}]}}"#,
+        entries.join(",")
+    );
+    std::fs::write(tmp.0.join("manifest.json"), manifest).unwrap();
+    let stdout = verify_with_python(&tmp).unwrap();
+    assert!(
+        stdout.contains("vectors=8 total_frames=8 lossless=8 raw=0 lossy=0 failures=0"),
+        "{stdout}"
+    );
+
+    // A quotient of 2^31 with k=2 would wrap a malformed residual to silence.
+    let mut zz = [0; 235];
+    zz[0] = 1 << 31;
+    let mut arith = [0; 656];
+    let len = encode_quotients(&zz, 0, &mut arith).unwrap();
+    let mut channel = [0; 656];
+    let lpc = QuantLpc::CONSTANT;
+    pack_lossless_channel(0, &lpc, &arith[..len], 2, &zz, &[0; 5], 24, &mut channel).unwrap();
+    write_vector(0, &channel, &[0; 240]);
+    let error = verify_with_python(&tmp).unwrap_err();
+    assert!(
+        error.contains("residual 0: zigzag value exceeds u32"),
+        "{error}"
+    );
+}
+
+#[test]
 fn compression_effort_high_beats_or_ties_standard_and_matches_oracle_count() {
     let vectors = load_vectors();
     // Deduplicate the 6 signals per bit depth across lossless oracle modes.
