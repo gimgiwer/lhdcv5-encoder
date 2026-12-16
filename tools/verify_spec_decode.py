@@ -27,8 +27,11 @@ WARMUP_WIDTHS_16B = (3, 6, 7, 8, 9, 10, 10, 10)
 WARMUP_WIDTHS_24B = (11, 14, 15, 16, 17, 18, 18, 18)
 
 
+def nominal_rate(sr: int) -> int:
+    return 48000 if sr == 44100 else sr
+
+
 def overlap_samples(sr: int, interval: int) -> int:
-    sr_nom = 48000 if sr == 44100 else sr
     if interval == 25:
         ov_01ms = 10
     elif interval == 50:
@@ -37,7 +40,7 @@ def overlap_samples(sr: int, interval: int) -> int:
         ov_01ms = 25
     else:
         ov_01ms = 0
-    return (sr_nom * ov_01ms) // 10000
+    return (nominal_rate(sr) * ov_01ms) // 10000
 
 
 def parse_outer_header(frame: bytes, raw_mode: bool, lossless_enable: bool, sr: int) -> tuple[int, int, int]:
@@ -272,6 +275,13 @@ def verify_manifest(vectors_dir: pathlib.Path) -> int:
         mode = entry["mode"]
         sig = entry["signal"]
         sr = int(entry["sr"])
+        expected_samples = nominal_rate(sr) * interval // 10000
+        if n_samples != expected_samples:
+            failures.append(
+                f"{mode}/{sig}: {sr} Hz at interval {interval} needs {expected_samples} "
+                f"samples per frame per channel, manifest declares {n_samples}"
+            )
+            continue
         bps = int(entry["bits"])
         ll_status = bool(entry["lossless_status"])
         raw_mode = bool(entry["lossless_raw"])
@@ -280,6 +290,12 @@ def verify_manifest(vectors_dir: pathlib.Path) -> int:
 
         enc_bytes = (vectors_dir / entry["encoded_file"]).read_bytes()
         pcm_bytes = (vectors_dir / entry["pcm_file"]).read_bytes()
+        expected_bytes = len(entry["frame_sizes"]) * 2 * raw_ch_bytes
+        if len(pcm_bytes) < expected_bytes:
+            failures.append(
+                f"{mode}/{sig}: reference PCM has {len(pcm_bytes)} bytes, needs {expected_bytes}"
+            )
+            continue
 
         off = 0
         frame_kinds: list[str] = []

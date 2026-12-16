@@ -6,7 +6,8 @@ use common::ref_decoder::{
 use common::signals::{frame_ch, gen, white_noise};
 use common::vectors::{load_vectors, pack_pcm, vectors_dir};
 use lhdcv5::lhdc_api::{
-    Context, LHDC_ENC_INTERVAL_10MS, LHDC_FRAME_5MS, LHDC_QUALITY_HIGH, LHDC_VERSION_1,
+    Context, LHDC_ENC_INTERVAL_10MS, LHDC_FRAME_5MS, LHDC_QUALITY_HIGH, LHDC_QUALITY_HIGH5,
+    LHDC_VERSION_1,
 };
 use lhdcv5::lhdc_enc::lhdc_enc_header::{enc_process_header, Header, VERSION_INDEX};
 use lhdcv5::lhdc_enc::lossless::{CompressionEffort, LosslessConfig, LosslessEncoder};
@@ -365,6 +366,104 @@ fn rust_encoder_parity_verified_by_python_spec_decoder() {
             line.contains("max_abs_err=0"),
             "non-zero max_abs_err in line: {line}"
         );
+    }
+}
+
+#[test]
+fn python_decoder_rejects_truncated_s24_reference() {
+    // Missing S24 bytes can look like valid silence to int.from_bytes.
+    let tmp = TempDir::new("lhdcv5_short_pcm");
+    let vector = load_vectors()
+        .into_iter()
+        .find(|v| v.name() == "lless_48k_24b/silence")
+        .unwrap();
+    let pcm = pack_pcm(&vector.pcm, 24);
+    std::fs::write(tmp.0.join("wire.bin"), vector.encoded).unwrap();
+    let manifest = format!(
+        r#"{{"frame_duration_0p1ms":50,"samples_per_frame_per_ch":240,
+             "vectors":[{{"mode":"lless_48k_24b","signal":"silence","sr":48000,"bits":24,
+             "lossless_status":true,"lossless_raw":false,"frame_sizes":{:?},
+             "encoded_file":"wire.bin","pcm_file":"reference.pcm"}}]}}"#,
+        vector.frame_sizes
+    );
+    std::fs::write(tmp.0.join("manifest.json"), manifest).unwrap();
+    let path = tmp.0.join("reference.pcm");
+    std::fs::write(&path, &pcm).unwrap();
+    let stdout = verify_with_python(&tmp).unwrap();
+    assert!(
+        stdout.contains("total_frames=8 lossless=8 raw=0 lossy=0 failures=0"),
+        "{stdout}"
+    );
+    for missing in [1, 240 * 2 * 3] {
+        let actual = pcm.len() - missing;
+        std::fs::write(&path, &pcm[..actual]).unwrap();
+        let error = verify_with_python(&tmp).unwrap_err();
+        assert!(
+            error.contains(&format!("reference PCM has {actual} bytes, needs 11520")),
+            "{error}"
+        );
+        assert!(
+            error.contains("total_frames=0 lossless=0 raw=0 lossy=0 failures=1"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn python_decoder_checks_native_raw_sample_geometry() {
+    let tmp = TempDir::new("lhdcv5_native_raw");
+    let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+    ctx.init_encoder_ex(
+        44_100,
+        24,
+        LHDC_QUALITY_HIGH5,
+        LHDC_FRAME_5MS,
+        1442,
+        LHDC_ENC_INTERVAL_10MS,
+        true,
+    )
+    .unwrap();
+    ctx.set_lossless_raw_enable(true).unwrap();
+    // With a wrong frame length these RAW low bytes look like two lossy flags.
+    let mut samples = white_noise(1, 240, 24, 0x44100);
+    samples[..2].copy_from_slice(&[256, -256]);
+    let pcm = pack_pcm(&samples, 24);
+    let mut frame = [0; 1442];
+    let (mut bytes, mut frames) = (0, 0);
+    ctx.enc_process(&pcm, &mut frame, &mut bytes, &mut frames)
+        .unwrap();
+    assert_eq!((bytes, frames), (1442, 1));
+    std::fs::write(tmp.0.join("wire.bin"), frame).unwrap();
+    std::fs::write(tmp.0.join("reference.pcm"), pcm).unwrap();
+
+    for declared in [240, 220, 221] {
+        let manifest = format!(
+            r#"{{"frame_duration_0p1ms":50,"samples_per_frame_per_ch":{declared},
+                 "vectors":[{{"mode":"native_raw","signal":"noise","sr":44100,"bits":24,
+                 "lossless_status":true,"lossless_raw":true,"frame_sizes":[1442],
+                 "encoded_file":"wire.bin","pcm_file":"reference.pcm"}}]}}"#
+        );
+        std::fs::write(tmp.0.join("manifest.json"), manifest).unwrap();
+        let result = verify_with_python(&tmp);
+        if declared == 240 {
+            let stdout = result.unwrap();
+            assert!(
+                stdout.contains("total_frames=1 lossless=0 raw=1 lossy=0 failures=0"),
+                "{stdout}"
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains(&format!(
+                    "needs 240 samples per frame per channel, manifest declares {declared}"
+                )),
+                "{error}"
+            );
+            assert!(
+                error.contains("total_frames=0 lossless=0 raw=0 lossy=0 failures=1"),
+                "{error}"
+            );
+        }
     }
 }
 
