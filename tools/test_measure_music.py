@@ -1,15 +1,28 @@
 """Optional regression tests for the FFmpeg/libopus comparison."""
 
 import argparse
+import csv
+import io
 import math
 import shutil
 import subprocess
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
-from measure_music import main, opus_reference, parse_rates, truncate_to_s16
+from measure_music import (
+    common_48k_samples,
+    main,
+    measure,
+    opus_bracket,
+    opus_reference,
+    parse_rates,
+    resample_441,
+    truncate_to_s16,
+    wav,
+)
 
 
 def has_libopus() -> bool:
@@ -47,6 +60,118 @@ class MeasureMusicTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
                 parse_rates(bad)
 
+    def test_opus_columns_are_rate_specific(self):
+        for rate, prefixes in (
+            (48000, ("opus",)),
+            (44100, ("opus_floor", "opus_ceil")),
+        ):
+            with (
+                self.subTest(rate=rate),
+                patch(
+                    "sys.argv",
+                    [
+                        "measure_music",
+                        "--model",
+                        "model",
+                        "--sample-rate",
+                        str(rate),
+                        "--opus",
+                        "clip",
+                    ],
+                ),
+                patch("measure_music.measure", return_value=[]),
+                patch("sys.stdout", new_callable=io.StringIO) as stdout,
+            ):
+                main()
+                (header,) = csv.reader(io.StringIO(stdout.getvalue()))
+                self.assertEqual(len(header), 9 + 3 * len(prefixes))
+                self.assertEqual(
+                    header[9:],
+                    [
+                        f"{p}_{field}"
+                        for p in prefixes
+                        for field in ("encoded_bps", "visqol_mono", "peaq_stereo")
+                    ],
+                )
+
+    def test_opus_bracket(self):
+        self.assertEqual(opus_bracket(149_940), (148_800, 150_400))
+        self.assertEqual(opus_bracket(320_000), (320_000, 320_000))
+        self.assertEqual(opus_bracket(511_999), (510_400, 512_000))
+        self.assertEqual(opus_bracket(512_001), (None, None))
+        with patch("measure_music.OPUS_MAX_BPS", 510_000):
+            self.assertEqual(opus_bracket(509_100), (508_800, None))
+
+    def test_44100_measure_uses_common_domain_and_dedupes(self):
+        frames = 184 * 240
+        native = frames - 96
+        common = common_48k_samples(native)
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            clip = folder / "test.s24le"
+            clip.write_bytes(bytes((frames + 97) * 6))
+            for kbps in (147, 233, 600):
+                (folder / f"{kbps}.s24le").write_bytes(bytes(native * 6))
+            csv_result = "147,149940,1,1,1,1\n233,235200,1,1,1,1\n600,602700,1,1,1,1\n"
+
+            def pretend_opus(source, directory, bps, samples):
+                self.assertEqual(source, folder / "reference-48k.s24le")
+                self.assertEqual(directory, folder)
+                self.assertEqual(samples + 96, common)
+                return directory / "opus.s24le", bps
+
+            with (
+                patch(
+                    "measure_music.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, stdout=csv_result),
+                ),
+                patch("measure_music.resample_441") as resample,
+                patch(
+                    "measure_music.wav", side_effect=["ref-mono", "ref-stereo"]
+                ) as wave_out,
+                patch(
+                    "measure_music.external_scores", return_value=["2", "3"]
+                ) as score,
+                patch("measure_music.opus_reference", side_effect=pretend_opus) as opus,
+            ):
+                rows = measure(
+                    clip,
+                    folder,
+                    Path("model"),
+                    "visqol",
+                    "peaq",
+                    44100,
+                    True,
+                    bits=16,
+                    rates=(147, 233, 600),
+                )
+
+            self.assertEqual(
+                [x.args[2] for x in opus.call_args_list], [148800, 150400, 235200]
+            )
+            self.assertEqual(
+                [r[9:] for r in rows],
+                [
+                    ["148800", "2", "3", "150400", "2", "3"],
+                    ["235200", "2", "3", "235200", "2", "3"],
+                    [""] * 6,
+                ],
+            )
+            self.assertEqual(
+                resample.call_args_list[0].args[0],
+                folder / "reference-s16-in-s24.s24le",
+            )
+            self.assertEqual(len(resample.call_args_list), 4)
+            self.assertTrue(
+                all(x.args[-2:] == (native, common) for x in resample.call_args_list)
+            )
+            self.assertTrue(
+                all(x.args[-2:] == (common, 48000) for x in wave_out.call_args_list)
+            )
+            self.assertTrue(
+                all(x.args[3:5] == (common, 48000) for x in score.call_args_list)
+            )
+
     def test_s16_reference_preserves_signed_samples_across_chunks(self):
         samples = [-8_388_608, -257, -256, -1, 0, 1, 255, 256, 8_388_607] * 8000
         with tempfile.TemporaryDirectory() as work:
@@ -76,7 +201,7 @@ class MeasureMusicTest(unittest.TestCase):
             clip.write_bytes(
                 b"".join(x.to_bytes(3, "little", signed=True) * 2 for x in impulse)
             )
-            for expected in [163_200, 502_400]:
+            for expected in [163_200, 502_400, 512_000]:
                 with self.subTest(target=expected):
                     decoded, rate = opus_reference(
                         clip, folder, expected, source_frames - 96
@@ -95,3 +220,63 @@ class MeasureMusicTest(unittest.TestCase):
                         ),
                     )
                     self.assertEqual(lag, 0)
+
+    @unittest.skipUnless(has_libopus(), "FFmpeg with libopus and ffprobe required")
+    def test_44100_opus_alignment_after_common_resample_and_trim(self):
+        native = 64 * 240 - 96
+        common = common_48k_samples(native)
+        self.assertGreater(native * 160 // 147 - common, 0)
+        markers = (147 * 36, 147 * 42, 147 * 51)
+        amplitudes = (
+            (3_110_271, -1_410_513),
+            (-2_940_913, 994_105),
+            (1_744_446, -2_212_808),
+        )
+        raw = bytearray((native + 133) * 6)
+        for t, stereo in zip(markers, amplitudes, strict=True):
+            raw[6 * t : 6 * (t + 1)] = b"".join(
+                x.to_bytes(3, "little", signed=True) for x in stereo
+            )
+
+        def sample(data, t, ch, depth):
+            i = depth * (2 * t + ch)
+            return int.from_bytes(data[i : i + depth], "little", signed=True)
+
+        def check_onsets(pcm, trim, depth):
+            for onset, stereo in zip(markers, amplitudes, strict=True):
+                t = onset * 160 // 147 - trim
+                for ch, level in enumerate(stereo):
+                    with self.subTest(onset=onset, channel=ch, trim=trim, depth=depth):
+                        # Check each signed peak, not just output length.
+                        k = max(
+                            range(t - 120, t + 121),
+                            key=lambda k: abs(sample(pcm, k, ch, depth)),
+                        )
+                        self.assertEqual(k, t)
+                        self.assertGreater(sample(pcm, k, ch, depth) * level, 0)
+
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            source, s16, ref, lh = (
+                folder / f"{name}.s24le" for name in ("source", "s16", "ref", "lh")
+            )
+            source.write_bytes(raw)
+            truncate_to_s16(source, s16)
+            lh_source = folder / "lh-input.s24le"
+            lh_source.write_bytes(s16.read_bytes()[: native * 6])
+            resample_441(s16, ref, native, common)
+            resample_441(lh_source, lh, native, common)
+            self.assertEqual(ref.read_bytes(), lh.read_bytes())
+            self.assertEqual(len(ref.read_bytes()), common * 6)
+            check_onsets(ref.read_bytes(), 0, 3)
+            for target in opus_bracket(149_940):
+                assert target is not None
+                dec, actual = opus_reference(ref, folder, target, common - 96)
+                self.assertEqual(actual, target)
+                check_onsets(dec.read_bytes(), 0, 3)
+                for name, pcm in (("ref", ref), ("opus", dec)):
+                    wav_path = wav(pcm, folder, name, 2, common, 48000)
+                    with wave.open(wav_path, "rb") as wf:
+                        self.assertEqual(wf.getframerate(), 48000)
+                        self.assertEqual(wf.getnframes(), common - 9600)
+                        check_onsets(wf.readframes(wf.getnframes()), 4800, 2)

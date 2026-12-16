@@ -136,6 +136,10 @@ Pass `--rates 64,96,128,160,320,500,1000,1400` to choose nominal LHDC rates for 
 
 For a matched-rate Opus reference, add `--opus` with 48 kHz input and FFmpeg built with libopus. It encodes the same full frames as restricted-low-delay Opus at 5 ms, stereo, CBR, and matches the measured LHDC frame bitrate through 512 kbps to within one encoded byte per 5 ms. Opus packet sizes exclude Ogg framing; LHDC includes its two-byte frame header. Neither rate includes Bluetooth overhead. The same aligned sample interval and gain feed both metrics, with Ogg pre-skip and end trimming applied by the decoder. Rows above the Opus limit have empty Opus columns. This is a fixed-rate codec comparison, not a comparison of adaptive transport behavior or listening scores.
 
+With 44.1 kHz input, `--sample-rate 44100 --opus` reports the lower and upper 5 ms Opus CBR rates around LHDC's actual bitrate. Each rate is at most one 5 ms packet byte away (1,600 bps); the `opus_floor_*` and `opus_ceil_*` CSV columns report the actual rates and their separate scores. If both endpoints coincide, they reuse one encode. Unavailable endpoints are left blank.
+
+This is not native 44.1 kHz Opus: the source and valid LHDC output are resampled once with the same FFmpeg filter, from sample zero, into a common 48 kHz score domain. Less than one 5 ms frame may be dropped to end all three paths at a complete Opus frame. Both metrics then use the same gain and trim 100 ms from each end. The native LHDC diagnostics are unchanged; external LHDC scores can differ slightly from a 44.1 kHz run without `--opus`, which trims before resampling.
+
 ### Transient comparisons
 
 Mark onsets on the original stereo PCM before comparing encoders. Use zero-based sample positions per channel, not byte offsets. Run the first command on each revision with the same master and settings, changing `base` to `trial` for the second run. Use two empty output directories.

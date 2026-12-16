@@ -72,6 +72,56 @@ OPUS_MAX_BPS = 512_000
 OPUS_BYTE_BPS = 8 * 48_000 // OPUS_FRAME_SAMPLES
 
 
+def opus_bracket(target_bps: int) -> tuple[int | None, int | None]:
+    """The adjacent 5 ms CBR rates, or no comparison above the Opus limit."""
+    if not 0 < target_bps <= OPUS_MAX_BPS:
+        return None, None
+    lower, remainder = divmod(target_bps, OPUS_BYTE_BPS)
+    floor = lower * OPUS_BYTE_BPS
+    ceil = floor + (OPUS_BYTE_BPS if remainder else 0)
+    return floor or None, ceil if ceil <= OPUS_MAX_BPS else None
+
+
+def common_48k_samples(native_samples: int) -> int:
+    # Preserve a common interval and stop at a complete Opus frame. There is
+    # no extra scoring padding; at most 239 whole 48 kHz samples are discarded.
+    return (native_samples * 160 // (147 * OPUS_FRAME_SAMPLES)) * OPUS_FRAME_SAMPLES
+
+
+def resample_441(
+    source: Path, destination: Path, native_samples: int, samples: int
+) -> None:
+    """Resample the same native prefix for the source and LHDC, before trim/gain."""
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "s24le",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-i",
+            str(source),
+            "-af",
+            f"atrim=end_sample={native_samples},aresample=48000:dither_method=none,atrim=end_sample={samples}",
+            "-c:a",
+            "pcm_s24le",
+            "-f",
+            "s24le",
+            str(destination),
+        ],
+        check=True,
+        timeout=60,
+    )
+    if destination.stat().st_size != samples * 6:
+        raise ValueError(f"Unexpected common-domain sample count in {destination}")
+
+
 def opus_reference(
     clip: Path, folder: Path, target_bps: int, samples: int
 ) -> tuple[Path, int]:
@@ -239,8 +289,31 @@ def measure(
         stdout=subprocess.PIPE,
         timeout=180 + length * len(rates) // 240000,
     )
-    mono = wav(source, folder, "reference", 1, samples, rate)
-    stereo = wav(source, folder, "reference", 2, samples, rate)
+    bracket = compare_opus and rate == 44100
+    reference, score_rate, score_samples = source, rate, samples
+    if bracket:
+        score_rate = 48000
+        score_samples = common_48k_samples(samples)
+        reference = folder / "reference-48k.s24le"
+        resample_441(source, reference, samples, score_samples)
+
+    mono = wav(reference, folder, "reference", 1, score_samples, score_rate)
+    stereo = wav(reference, folder, "reference", 2, score_samples, score_rate)
+
+    def metrics(pcm: Path, name: str) -> list[str]:
+        return external_scores(
+            pcm,
+            folder,
+            name,
+            score_samples,
+            score_rate,
+            model,
+            visqol,
+            peaq,
+            mono,
+            stereo,
+        )
+
     rows = []
     for line in run.stdout.splitlines():
         if not re.match(r"^\d+,", line):
@@ -252,30 +325,37 @@ def measure(
         pcm = folder / f"{name}.s24le"
         if pcm.stat().st_size != samples * 6:
             raise ValueError(f"Unexpected decoded length at {name} kbps")
-        scores = external_scores(
-            pcm, folder, name, samples, rate, model, visqol, peaq, mono, stereo
-        )
+        if bracket:
+            common_pcm = folder / f"{name}-48k.s24le"
+            resample_441(pcm, common_pcm, samples, score_samples)
+            pcm = common_pcm
+        scores = metrics(pcm, name)
         opus = []
-        if compare_opus:
+        if bracket:
+            values: dict[int | None, list[str]] = {None: ["", "", ""]}
+            target_bps = int(row[1])
+            for endpoint in opus_bracket(target_bps):
+                if endpoint not in values:
+                    # Score each arm before opus_reference overwrites its PCM.
+                    assert endpoint is not None
+                    decoded, actual_bps = opus_reference(
+                        reference, folder, endpoint, score_samples - 96
+                    )
+                    if actual_bps != endpoint:
+                        raise ValueError(
+                            f"Expected {endpoint} bps Opus CBR, got {actual_bps}"
+                        )
+                    values[endpoint] = [
+                        str(actual_bps),
+                        *metrics(decoded, f"opus-{endpoint}"),
+                    ]
+                opus.extend(values[endpoint])
+        elif compare_opus:
             if (target_bps := int(row[1])) <= OPUS_MAX_BPS:
                 decoded, actual_bps = opus_reference(
                     source, folder, target_bps, samples
                 )
-                opus = [
-                    str(actual_bps),
-                    *external_scores(
-                        decoded,
-                        folder,
-                        "opus",
-                        samples,
-                        rate,
-                        model,
-                        visqol,
-                        peaq,
-                        mono,
-                        stereo,
-                    ),
-                ]
+                opus = [str(actual_bps), *metrics(decoded, "opus")]
             else:
                 opus = ["", "", ""]
         rows.append([clip.name, *row, *scores, *opus])
@@ -310,7 +390,7 @@ def main() -> None:
     parser.add_argument(
         "--opus",
         action="store_true",
-        help="compare 5 ms Opus CBR up to 512 kbps at 48 kHz",
+        help="compare 5 ms Opus CBR; at 44.1 kHz resample both paths and bracket the rate",
     )
     parser.add_argument(
         "--bits",
@@ -326,8 +406,16 @@ def main() -> None:
         help="comma-separated nominal LHDC rates in kbps (default: 160 through 1000)",
     )
     args = parser.parse_args()
-    if args.opus and args.sample_rate != 48000:
-        parser.error("--opus requires 48 kHz PCM to avoid an unequal resampling step")
+    opus_fields = []
+    if args.opus:
+        prefixes = (
+            ("opus",) if args.sample_rate == 48000 else ("opus_floor", "opus_ceil")
+        )
+        opus_fields = [
+            f"{prefix}_{field}"
+            for prefix in prefixes
+            for field in ("encoded_bps", "visqol_mono", "peaq_stereo")
+        ]
     writer = csv.writer(sys.stdout)
     writer.writerow(
         [
@@ -341,11 +429,7 @@ def main() -> None:
             "visqol_mono",
             "peaq_stereo",
         ]
-        + (
-            ["opus_encoded_bps", "opus_visqol_mono", "opus_peaq_stereo"]
-            if args.opus
-            else []
-        )
+        + opus_fields
     )
     for clip in args.clips:
         with tempfile.TemporaryDirectory() as work:
