@@ -290,9 +290,9 @@ fn encode_lossy_rust(
         lhdc_enc_encode(&mut planar, &mut pkt, &mut out_sz, &mut ctx);
         assert!(out_sz > 2, "invalid encoded frame size {out_sz}");
         let pkt_slice = &pkt[..out_sz as usize];
-        let (hdr, ch_len, is_raw) = parse_header(pkt_slice, &params)
+        let (hdr, ch_len, codec_version) = parse_header(pkt_slice, &params)
             .unwrap_or_else(|e| panic!("header parse failed at {sr}/{bits}b/{bitrate_bps}: {e}"));
-        assert_eq!(is_raw, 0, "unexpected raw flag in pure lossy mode");
+        assert_eq!(codec_version, 0, "unexpected low-level header version");
         assert_eq!(
             ch_len, expected_ch,
             "unexpected ch_len at {sr}/{bitrate_bps}"
