@@ -13,7 +13,7 @@ Downstream consumers (`a2dp-codec-lhdc.c` in PipeWire and `a2dp_vendor_lhdcv5` i
 | `lhdcv5BT_get_handle` | `int32_t (uint32_t version, HANDLE_LHDC_BT *h)` | `int32_t (int32_t version, HANDLE_LHDC_BT *h)` | Allocates encoder context (`version = 1` for `VERSION_1`). |
 | `lhdcv5BT_free_handle` | `int32_t (HANDLE_LHDC_BT h)` | `int32_t (HANDLE_LHDC_BT h)` | Frees encoder context. |
 | `lhdcv5BT_get_block_Size` | `int32_t (HANDLE_LHDC_BT h, uint32_t *samples_per_frame)` | `int32_t (HANDLE_LHDC_BT h, int32_t *samples_per_frame)` | Returns PCM samples per frame per channel (`240` for 48 kHz 5 ms, `480` for 96 kHz 5 ms). |
-| `lhdcv5BT_init_encoder` | `int32_t (h, uint32_t sr, uint32_t bits, uint32_t bitrate_inx, uint32_t mtu, uint32_t interval, uint32_t is_lossless_enable)` | V5.2.5 `.so`: reads 6 params (`h..interval`, hardcodes `frame_duration = 50`, `is_lossless_enable = 0` to `lhdcv5_util_init_encoder`). V5.2.5 `.h` / AOSP17 `.c`: 8 params inserting `frame_duration` after `bits` and `is_lossless_enable` last (`lhdcv5BT_init_encoder_ex`). | ABI divergence; see Section 1.4. |
+| `lhdcv5BT_init_encoder` | `int32_t (h, uint32_t sr, uint32_t bits, uint32_t bitrate_inx, uint32_t mtu, uint32_t interval, uint32_t is_lossless_enable)` | V5.2.5 `.so`: reads 6 params (`h..interval`, hardcodes `frame_duration = 50`, `is_lossless_enable = 0` to `lhdcv5_util_init_encoder`). V5.2.5 header: 9 params, ending with `is_br128_enable`. Pinned AOSP17 header and source: 8 params, with `frame_duration` after `bits` and `is_lossless_enable` last. | ABI divergence; see Section 1.4. |
 | `lhdcv5BT_encode` | `int32_t (h, void *in_pcm, uint32_t in_bytes, uint8_t *out, uint32_t out_buf_bytes, uint32_t *out_bytes, uint32_t *out_frames)` | Legacy 6-arg `(h, in_pcm, in_bytes, out, out_bytes, out_frames)` | Encodes one PCM block (`samples_per_frame * ch * padded_sample_bytes`) into `out[..out_buf_bytes]`; returns `LHDC_FRET_BUF_NOT_ENOUGH` (`-11`) if too small. |
 
 ### 1.2 Bitrate, MTU, and lossless control symbols
@@ -59,20 +59,22 @@ Downstream consumers (`a2dp-codec-lhdc.c` in PipeWire and `a2dp_vendor_lhdcv5` i
 
 ### 1.4 `lhdcv5BT_init_encoder` signature reconciliation
 
-Savitech AOSP17 `inc/lhdcv5BT.h` declares 9 parameters (with `is_br128_enable`), whereas its own `src/lhdcv5BT_enc.c` and `a2dp_vendor_lhdcv5_encoder.cc` define and call 8 parameters:
+At Savitech AOSP17 commit `9ec21b2`, `inc/lhdcv5BT.h`, `src/lhdcv5BT_enc.c`, and the Android caller `a2dp_vendor_lhdcv5_encoder.cc` agree on eight arguments:
 
 ```c
 int32_t lhdcv5BT_init_encoder(
     HANDLE_LHDC_BT handle,
     uint32_t sampling_freq,
     uint32_t bits_per_sample,
-    uint32_t frame_duration,     // 50 (5.0 ms) or 25 (2.5 ms in V5.3.0.1)
-    uint32_t bitrate_inx,        // 0..14
+    uint32_t frame_duration,     // 0.1 ms units; 25 for negotiated 2.5 ms
+    uint32_t bitrate_inx,        // 0..13
     uint32_t mtu,                // encoder_mtu = bt_mtu - 14 (RTP 12B + LHDC 2B)
     uint32_t interval,           // encode interval in ms (10 or 20)
     uint32_t is_lossless_enable  // 0 or 1
 );
 ```
+
+The AOSP17 wrapper calls the eight-argument `lhdcv5_util_init_encoder` with `bitrate_inx` before `frame_duration`. The older V5.2.5 headers `inc/lhdcv5BT.h` and `include/lhdcv5_api.h` declare nine-argument wrapper and utility functions, both ending with `is_br128_enable`. `tools/oracle_driver.c` uses that older utility signature; the declarations do not establish the ABI of the older prebuilt wrapper.
 
 The Rust library keeps the seven-argument AOSP/PipeWire ABI: `lhdcv5BT_init_encoder(handle, sr, bits, bitrate_inx, mtu, interval, is_lossless_enable)`. Existing callers pass zero in the reserved seventh slot and stay lossy. Only pass one for a negotiated lossless configuration.
 

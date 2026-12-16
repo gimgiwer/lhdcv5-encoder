@@ -25,6 +25,8 @@ Let `sr_nom = 48000` when `sr == 44100`, otherwise `sr_nom = sr`.
   - `interval = 50` (5.0 ms): `M = 96` @ 44.1/48 kHz, `192` @ 96 kHz
   - `interval = 75` or `100`: `M = 120` @ 44.1/48 kHz, `240` @ 96 kHz
 
+These lengths describe block geometry. The standalone Rust lossless encoder can use `interval = 25`, but the Rust streaming and C APIs currently require a 5 ms frame. The 2.5 ms geometry does not establish support in a given vendor build.
+
 ### 1.3 Stereo handling
 
 `lhdc_v5_enc_encode` (`0x22b8c..0x22c28`) encodes channels independently in channel order (`ch0`, then `ch1`), each to its own byte-aligned slice of `enc_frm_len` bytes. No M/S, L/S, or R/S stereo decorrelation exists in `liblhdcv5.so`.
