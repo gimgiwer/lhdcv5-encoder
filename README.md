@@ -136,6 +136,19 @@ Pass `--rates 64,96,128,160,320,500,1000,1400` to choose nominal LHDC rates for 
 
 For a matched-rate Opus reference, add `--opus` with 48 kHz input and FFmpeg built with libopus. It encodes the same full frames as restricted-low-delay Opus at 5 ms, stereo, CBR, and matches the measured LHDC frame bitrate through 512 kbps to within one encoded byte per 5 ms. Opus packet sizes exclude Ogg framing; LHDC includes its two-byte frame header. Neither rate includes Bluetooth overhead. The same aligned sample interval and gain feed both metrics, with Ogg pre-skip and end trimming applied by the decoder. Rows above the Opus limit have empty Opus columns. This is a fixed-rate codec comparison, not a comparison of adaptive transport behavior or listening scores.
 
+### Transient comparisons
+
+Mark onsets on the original stereo PCM before comparing encoders. Use zero-based sample positions per channel, not byte offsets. Run the first command on each revision with the same master and settings, changing `base` to `trial` for the second run. Use two empty output directories.
+
+```sh
+LHDC_TEST_PCM="$PWD/clip.s24le" LHDC_TEST_RATE=44100 LHDC_TEST_BITS=24 LHDC_QUALITY_DIR="$PWD/base" cargo test --release --test lossy_quality measure_lossy_music -- --ignored --nocapture
+python3 tools/measure_transients.py clip.s24le base trial --sample-rate 44100 --bits 24 --onsets 8820 44100 > events.csv
+```
+
+The CSV pairs the same event and bitrate across both exports. It reports stereo and side `(L - R) / 2` RMS errors in dBFS. Positive deltas mean more error. Zero error reads as `-inf`, with zero delta if both errors vanish. Window labels use milliseconds relative to the onset. For example, `pre4-2` covers 4 to 2 ms before it. Sample counts round down at the native rate.
+
+The tool checks the bitrate grid and decoded length (complete 240-sample frames minus 96 trailing samples). It cannot detect a time shift, wrong sample rate or different master from file lengths alone.
+
 ### Offline hybrid verification
 
 At a negotiated compressed-lossless tier, the streaming encoder keeps the standard predictor and Rice parameter whenever they fit. On a channel-budget overflow, it reuses the same LPC analysis and overlap history to try the bounded high-effort parameter search before falling back to RAW or lossy. Neither the accepted frame size nor the decoder syntax changes. This cannot enable lossless on a receiver or MTU that does not support a lossless tier.
