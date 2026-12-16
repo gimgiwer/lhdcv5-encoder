@@ -351,27 +351,27 @@ impl LosslessEncoder {
         let block_len = m + n;
         let bps = self.config.bits_per_sample;
 
-        if lpc_mode == 1 {
-            let ws = &mut self.ws;
+        let block = if lpc_mode == 1 {
             apply_overlap_crossfade(
-                &ws.overlap_hist[ch][..m],
-                &ws.ov_wa[..m],
-                &ws.ov_wb[..m],
-                &mut ws.x_buf[..m],
+                &self.ws.overlap_hist[ch][..m],
+                &self.ws.ov_wa[..m],
+                &self.ws.ov_wb[..m],
+                &mut self.ws.x_buf[..m],
             );
-            ws.x_buf[m..block_len].copy_from_slice(pcm);
+            self.ws.x_buf[m..block_len].copy_from_slice(pcm);
+            &self.ws.x_buf[..block_len]
         } else {
-            self.ws.x_buf[..n].copy_from_slice(pcm);
-        }
+            pcm
+        };
 
         // Fast-check lpc_mode=1 warmup range for minimum order 5 (if even order 5
         // overflows, higher orders will also fail since widths are monotonic).
-        if lpc_mode == 1 && !warmup_fits_mode1(&self.ws.x_buf[..block_len], MIN_ORDER, bps) {
+        if lpc_mode == 1 && !warmup_fits_mode1(block, MIN_ORDER, bps) {
             return Err(LosslessError::WarmupOverflow);
         }
 
-        let first = self.ws.x_buf[0];
-        let is_constant = self.ws.x_buf[..block_len].iter().all(|&s| s == first);
+        let first = block[0];
+        let is_constant = block.iter().all(|&s| s == first);
         if is_constant {
             let lpc = QuantLpc::CONSTANT;
             let num_res = block_len - lpc.order;
@@ -398,27 +398,29 @@ impl LosslessEncoder {
                 &self.ws.arith_buf[..arith_len],
                 k_rice,
                 &self.ws.zz[..num_res],
-                &self.ws.x_buf[..lpc.order],
+                &block[..lpc.order],
                 bps,
                 out,
             );
         }
 
         if bps == 24 {
-            self.encode_non_constant::<f64>(block_len, lpc_mode, out, retry_on_overflow)
+            self.encode_non_constant::<f64>(pcm, lpc_mode, out, retry_on_overflow)
         } else {
-            self.encode_non_constant::<f32>(block_len, lpc_mode, out, retry_on_overflow)
+            self.encode_non_constant::<f32>(pcm, lpc_mode, out, retry_on_overflow)
         }
     }
 
     fn encode_non_constant<F: LpcFloat + WorkspaceFloatExt>(
         &mut self,
-        block_len: usize,
+        pcm: &[i32],
         lpc_mode: u8,
         out: &mut [u8],
         retry_on_overflow: bool,
     ) -> Result<usize, LosslessError> {
         let bps = self.config.bits_per_sample;
+        let mode1 = lpc_mode == 1;
+        let block_len = pcm.len() + if mode1 { self.overlap_samples } else { 0 };
         // Pack strictly within `enc_frm_len` bytes (`out.len() * 8` bits, zero-padded).
         let budget_bits = out.len() * 8;
         let k_max = if bps == 24 { 31u8 } else { 15u8 };
@@ -426,25 +428,26 @@ impl LosslessEncoder {
         // Compute windowed autocorrelation and Levinson-Durbin.
         let lev = {
             let half = taper_half(block_len);
-            let (x_buf, win, xw) = F::workspace_slices(&mut self.ws, lpc_mode, half, block_len);
-            apply_taper(x_buf, win, xw);
+            let (prepared, win, xw) = F::workspace_slices(&mut self.ws, lpc_mode, half, block_len);
+            apply_taper(if mode1 { prepared } else { pcm }, win, xw);
             let r = autocorrelation(xw);
             levinson(&r)
+        };
+        let block = if mode1 {
+            &self.ws.x_buf[..block_len]
+        } else {
+            pcm
         };
 
         if self.config.effort == CompressionEffort::Standard {
             let standard = (|| {
                 let order = lev.order;
-                if lpc_mode == 1 && !warmup_fits_mode1(&self.ws.x_buf[..block_len], order, bps) {
+                if mode1 && !warmup_fits_mode1(block, order, bps) {
                     return Err(LosslessError::WarmupOverflow);
                 }
                 let lpc = quantize(&lev.sets[order - 1], order);
                 let num_res = block_len - order;
-                let sum_zz = residuals(
-                    &self.ws.x_buf[..block_len],
-                    &lpc,
-                    &mut self.ws.zz[..num_res],
-                );
+                let sum_zz = residuals(block, &lpc, &mut self.ws.zz[..num_res]);
                 let k_rice = select_k_rice(sum_zz, num_res, bps);
                 let fixed_bits = fixed_bit_overhead(order, num_res, k_rice, lpc_mode, bps);
                 let max_arith_bytes = budget_bits.saturating_sub(fixed_bits) / 8;
@@ -468,7 +471,7 @@ impl LosslessEncoder {
                     &self.ws.arith_buf[..arith_len],
                     k_rice,
                     &self.ws.zz[..num_res],
-                    &self.ws.x_buf[..order],
+                    &block[..order],
                     bps,
                     out,
                 )
@@ -493,17 +496,13 @@ impl LosslessEncoder {
         let mut saw_warmup_overflow = false;
 
         for order in MIN_ORDER..=lev.max_order.min(MAX_ORDER) {
-            if lpc_mode == 1 && !warmup_fits_mode1(&self.ws.x_buf[..block_len], order, bps) {
+            if mode1 && !warmup_fits_mode1(block, order, bps) {
                 saw_warmup_overflow = true;
                 continue;
             }
             let lpc = quantize(&lev.sets[order - 1], order);
             let num_res = block_len - order;
-            let sum_zz = residuals(
-                &self.ws.x_buf[..block_len],
-                &lpc,
-                &mut self.ws.zz[..num_res],
-            );
+            let sum_zz = residuals(block, &lpc, &mut self.ws.zz[..num_res]);
             let k_base = select_k_rice(sum_zz, num_res, bps);
 
             let k_lo = k_base.saturating_sub(2);
@@ -575,7 +574,7 @@ impl LosslessEncoder {
             &self.ws.best_arith_buf[..best_arith_len],
             best_k,
             &self.ws.best_zz[..num_res],
-            &self.ws.x_buf[..best_lpc.order],
+            &block[..best_lpc.order],
             bps,
             out,
         )
