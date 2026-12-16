@@ -179,7 +179,8 @@ fn ffi_null_guards_error_codes_and_repeated_alloc_free() {
     let mut dummy_out = [0u8; 4096];
     let mut scalar = 0u32;
     let mut scalar2 = 0u32;
-    let unaligned = ptr::dangling::<c_void>().wrapping_byte_add(1).cast_mut();
+    let mut aligned = 0u32;
+    let unaligned = ptr::from_mut(&mut aligned).wrapping_byte_add(1).cast();
 
     unsafe {
         let mut h: HandleLhdcBt = ptr::null_mut();
