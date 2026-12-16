@@ -468,6 +468,73 @@ fn python_decoder_checks_native_raw_sample_geometry() {
 }
 
 #[test]
+fn python_decoder_reads_negotiated_96k_v2_header() {
+    use lhdcv5::lhdc_api::LHDC_ENC_INTERVAL_20MS;
+    use std::{io::Write, process::Stdio};
+
+    let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+    ctx.init_encoder_ex(
+        96_000,
+        24,
+        LHDC_QUALITY_HIGH5,
+        LHDC_FRAME_5MS,
+        2820,
+        LHDC_ENC_INTERVAL_20MS,
+        true,
+    )
+    .unwrap();
+    let pcm = pack_pcm(&[1234, -227].repeat(480), 24);
+    let mut packet = [0; 2820];
+    let (mut bytes, mut frames) = (0, 0);
+    ctx.enc_process(&pcm, &mut packet, &mut bytes, &mut frames)
+        .unwrap();
+    assert_eq!((bytes, frames), (2626, 1));
+    let frame = &packet[..bytes as usize];
+    // V1 would read only the low ten bits and report 288 bytes per channel.
+    assert_eq!(frame[..2], [0x20, 0x15]);
+
+    let params = StreamParams::new(96_000, 24, false);
+    let decoded = decode_packet(frame, 1, &params).unwrap();
+    let decoded = &decoded[0];
+    assert_eq!(
+        (decoded.header_len, decoded.ch_len, decoded.version),
+        (2, 1312, 1)
+    );
+    assert!(decoded.all_lossless());
+    assert_eq!(decoded.channels[0].pcm.as_deref(), Some(&[1234; 480][..]));
+    assert_eq!(decoded.channels[1].pcm.as_deref(), Some(&[-227; 480][..]));
+
+    let script = r#"
+import sys
+from verify_spec_decode import decode_compressed_lossless_channel, parse_outer_header, unscramble_channel
+
+frame = sys.stdin.buffer.read()
+hdr, width, version = parse_outer_header(frame, False, True, 96000)
+assert (hdr, width, version) == (2, 1312, 1), (hdr, width, version)
+assert len(frame) == hdr + 2 * width
+for ch, expected in enumerate((1234, -227)):
+    start = hdr + ch * width
+    data = unscramble_channel(frame[start : start + width])
+    assert decode_compressed_lossless_channel(data, 480, 192, 24) == [expected] * 480, ch
+"#;
+    let mut python = Command::new("python3")
+        .args(["-B", "-E", "-c"])
+        .arg(script)
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools"))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run independent Python spec decoder");
+    python.stdin.take().unwrap().write_all(frame).unwrap();
+    let result = python.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
 fn manually_packed_mode1_p8_shift8_matches_both_decoders() {
     use common::ref_decoder::{decode_lossless_channel, unscramble};
     use lhdcv5::lhdc_api::LHDC_QUALITY_LOW;
