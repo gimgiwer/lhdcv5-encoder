@@ -254,6 +254,10 @@ impl Context {
             self.enc.abr.abr_default_bitrate_inx
         };
         let clamped = target_inx.clamp(self.enc.min_bitrate_inx, self.enc.auto_ceiling());
+        if clamped < LHDC_QUALITY_HIGH && self.enc.quality_status != LHDC_QUALITY_AUTO {
+            // Keep the active fixed mode when only the pending bitrate is reset.
+            self.enc.discard_redundant_pending_lossless_on();
+        }
         lhdcv5_encoder_set_target_bitrate_inx(&mut self.enc, clamped)?;
         Ok(())
     }

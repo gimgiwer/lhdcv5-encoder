@@ -649,6 +649,15 @@ impl Parameters {
                 .unwrap_or(self.lhdc_enc.lossless_on)
     }
 
+    pub(super) fn discard_redundant_pending_lossless_on(&mut self) {
+        if self.lhdc_enc.lossless_on
+            && self.pending_lossless_enable.is_none()
+            && self.pending_lossless_on == Some(true)
+        {
+            self.pending_lossless_on = None;
+        }
+    }
+
     pub fn set_lossless_on(&mut self, on: bool) {
         let allow = on && self.lhdc_enc.lossless_enable;
         self.abr.is_lless_on = if allow { 1 } else { 0 };

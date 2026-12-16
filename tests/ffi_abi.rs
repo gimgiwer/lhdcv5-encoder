@@ -1583,6 +1583,199 @@ fn ffi_reset_abr_uses_the_next_packet_mode() {
 }
 
 #[test]
+fn ffi_fixed_reset_below_high_keeps_active_mode() {
+    enum Case {
+        ResetOnly,
+        HighThenResetQueued,
+        HighThenResetAfterDrain,
+        Promote { enable_capability: bool },
+        TurnOff,
+    }
+
+    const MTU: usize = 665;
+    const GUARD: usize = 4;
+    const MID: usize = 156;
+    const LOW: usize = 125;
+    const fn packet_bytes(width: usize) -> usize {
+        2 * (2 + 2 * width)
+    }
+
+    let params = StreamParams::new(48_000, 24, false);
+    let sample = |i| [17 + i, -31 - 2 * i];
+    let check = |packet: &[u8], first, width, compressed| {
+        let decoded = decode_packet(packet, 2, &params).unwrap();
+        for (i, frame) in (first..).zip(decoded) {
+            assert_eq!(
+                (frame.header_len, frame.ch_len, frame.version),
+                (2, width, 1)
+            );
+            if compressed {
+                for (lane, value) in frame.channels.iter().zip(sample(i)) {
+                    assert!(matches!(
+                        lane.kind,
+                        ChannelKind::Lossless { lpc_mode: 0, .. }
+                    ));
+                    assert_eq!(lane.pcm.as_deref(), Some(&[value; 240][..]));
+                }
+            } else {
+                assert!(frame.all_lossy());
+            }
+        }
+    };
+
+    let run = |case| {
+        let g = HandleGuard::new();
+        let h = g.as_ptr();
+        let origin = !matches!(case, Case::Promote { .. });
+        let queued_enable = matches!(
+            case,
+            Case::Promote {
+                enable_capability: true
+            }
+        );
+        let origin_on = u32::from(origin);
+        let old_width = if origin { MID } else { LOW };
+        let next_width = if matches!(case, Case::TurnOff) {
+            LOW
+        } else {
+            MID
+        };
+        let reset_kbps = if next_width == MID { 500 } else { 400 };
+
+        // SAFETY: Each run owns a live handle and uses disjoint PCM, output, and count buffers.
+        unsafe {
+            let state = || {
+                let (mut rate, mut active, mut raw) = (0, 99, 99);
+                assert_eq!(lhdcv5BT_get_bitrate(h, &mut rate), LHDC_FRET_SUCCESS);
+                assert_eq!(
+                    lhdcv5BT_get_lossless_status(h, &mut active),
+                    LHDC_FRET_SUCCESS
+                );
+                assert_eq!(
+                    lhdcv5BT_get_lossless_raw_enabled(h, &mut raw),
+                    LHDC_FRET_SUCCESS
+                );
+                (rate, active, raw)
+            };
+            let reset = |expected| {
+                assert_eq!(
+                    lhdcv5BT_set_bitrate(h, LHDC_QUALITY_CTRL_RESET_ABR),
+                    LHDC_FRET_SUCCESS
+                );
+                assert_eq!(state(), expected);
+            };
+            let request = |bps, current_mode| {
+                assert_eq!(lhdcv5BT_set_bitrate_bps(h, bps), LHDC_FRET_SUCCESS);
+                assert_eq!(state(), (bps / 1000, current_mode, 0));
+            };
+            let encode = |i, expected| {
+                let pcm = pack_pcm(&sample(i).repeat(240), 24);
+                let mut out = [0xa5; MTU + 2 * GUARD];
+                let (mut bytes, mut frames) = (999, 999);
+                assert_eq!(
+                    lhdcv5BT_encode(
+                        h,
+                        pcm.as_ptr().cast(),
+                        pcm.len() as u32,
+                        out[GUARD..GUARD + MTU].as_mut_ptr(),
+                        MTU as u32,
+                        &mut bytes,
+                        &mut frames,
+                    ),
+                    LHDC_FRET_SUCCESS
+                );
+                assert_eq!((bytes as usize, frames), expected, "frame {i}");
+                let end = GUARD + bytes as usize;
+                assert!(out[..GUARD].iter().chain(&out[end..]).all(|&b| b == 0xa5));
+                out[GUARD..end].to_vec()
+            };
+
+            let quality = if origin {
+                LHDC_QUALITY_HIGH
+            } else {
+                LHDC_QUALITY_LOW
+            };
+            assert_eq!(
+                lhdcv5BT_init_encoder(
+                    h,
+                    48_000,
+                    24,
+                    quality,
+                    MTU as u32,
+                    10,
+                    u32::from(!queued_enable)
+                ),
+                LHDC_FRET_SUCCESS
+            );
+            if origin {
+                assert_eq!(state(), (1350, 1, 0));
+                reset((500, 1, 0));
+            } else {
+                assert_eq!(state(), (400, 0, 0));
+            }
+            assert!(encode(0, (0, 0)).is_empty());
+            if queued_enable {
+                assert_eq!(lhdcv5BT_set_lossless_enable(h, 1), LHDC_FRET_SUCCESS);
+            }
+            match case {
+                Case::HighThenResetQueued | Case::Promote { .. } => request(1_350_000, origin_on),
+                Case::TurnOff => request(320_000, origin_on),
+                Case::ResetOnly | Case::HighThenResetAfterDrain => {}
+            }
+            let reset_after_drain = matches!(case, Case::HighThenResetAfterDrain);
+            if !reset_after_drain {
+                reset((reset_kbps, origin_on, 0));
+            }
+
+            let old = encode(1, (packet_bytes(old_width), 2));
+            assert_eq!(state().1, origin_on);
+            check(&old, 0, old_width, origin);
+            if reset_after_drain {
+                request(1_350_000, 1);
+                reset((500, 1, 0));
+            }
+
+            assert!(encode(2, (0, 0)).is_empty());
+            let admitted = state();
+            let next = encode(3, (packet_bytes(next_width), 2));
+            assert_eq!(state(), admitted, "mode changed inside the next packet");
+            if queued_enable {
+                // A canceled promotion must leave the deferred capability enabled.
+                request(1_350_000, 1);
+            }
+            (old, next, admitted)
+        }
+    };
+
+    let (old_a, next_a, state_a) = run(Case::ResetOnly);
+    let (old_b, next_b, state_b) = run(Case::HighThenResetQueued);
+    let (old_c, next_c, state_c) = run(Case::HighThenResetAfterDrain);
+    assert!(
+        old_a == old_b && old_a == old_c,
+        "reset changed the admitted packet"
+    );
+    assert_eq!((state_a, state_c), ((500, 1, 0), (500, 1, 0)));
+    assert_eq!(
+        state_b, state_a,
+        "queued HIGH must not demote an active fixed stream"
+    );
+    assert!(
+        next_a == next_b && next_a == next_c,
+        "queued reset changed the next packet"
+    );
+    check(&next_a, 2, MID, true);
+
+    for enable_capability in [false, true] {
+        let (_, next, state) = run(Case::Promote { enable_capability });
+        assert_eq!(state, (500, 0, 0), "reset revived a canceled promotion");
+        check(&next, 2, MID, false);
+    }
+    let (_, next, state) = run(Case::TurnOff);
+    assert_eq!(state, (400, 0, 0), "reset ignored the queued demotion");
+    check(&next, 2, LOW, false);
+}
+
+#[test]
 fn ffi_release_timing_under_half_ms_per_5ms_frame() {
     let g = HandleGuard::new();
     let frames = 200usize;
