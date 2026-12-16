@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Compare LHDC bitrates on local 44.1 or 48 kHz stereo s24le clips."""
 
+from __future__ import annotations
+
 import argparse
 import csv
 import math
@@ -10,6 +12,13 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    if __package__:
+        from .body_moments import BodyCapture
+    else:
+        from body_moments import BodyCapture
 
 
 def score(command: list[str], label: str) -> float:
@@ -248,6 +257,7 @@ def measure(
     *,
     bits: int = 24,
     rates: tuple[int, ...] = DEFAULT_RATES,
+    body: BodyCapture | None = None,
 ) -> list[list[str]]:
     length = clip.stat().st_size
     if length % 6 or length < rate * 6:
@@ -255,6 +265,12 @@ def measure(
             f"Expected at least one second of complete stereo samples in {clip}"
         )
     samples = length // 1440 * 240 - 96
+    bracket = compare_opus and rate == 44100
+    score_samples = common_48k_samples(samples) if bracket else samples
+    if body is not None:
+        if not compare_opus:
+            raise ValueError("Body measurements require Opus")
+        body.prepare(rate, score_samples, samples)
     source = clip
     if bits == 16:
         # Keep the S24 container; truncate exactly as the Rust input path does.
@@ -289,13 +305,13 @@ def measure(
         stdout=subprocess.PIPE,
         timeout=180 + length * len(rates) // 240000,
     )
-    bracket = compare_opus and rate == 44100
-    reference, score_rate, score_samples = source, rate, samples
+    reference, score_rate = source, rate
     if bracket:
         score_rate = 48000
-        score_samples = common_48k_samples(samples)
         reference = folder / "reference-48k.s24le"
         resample_441(source, reference, samples, score_samples)
+    if body is not None:
+        body.reference = body.spectra(reference)
 
     mono = wav(reference, folder, "reference", 1, score_samples, score_rate)
     stereo = wav(reference, folder, "reference", 2, score_samples, score_rate)
@@ -330,11 +346,16 @@ def measure(
             resample_441(pcm, common_pcm, samples, score_samples)
             pcm = common_pcm
         scores = metrics(pcm, name)
+        target_bps = int(row[1]) if compare_opus else 0
+        arms = {}
+        if body is not None:
+            arms["lhdc"] = body.arm(pcm, target_bps, int(name) * 1000)
         opus = []
         if bracket:
             values: dict[int | None, list[str]] = {None: ["", "", ""]}
-            target_bps = int(row[1])
-            for endpoint in opus_bracket(target_bps):
+            body_arms: dict[int | None, dict[str, object] | None] = {None: None}
+            endpoints = opus_bracket(target_bps)
+            for endpoint in endpoints:
                 if endpoint not in values:
                     # Score each arm before opus_reference overwrites its PCM.
                     assert endpoint is not None
@@ -345,22 +366,36 @@ def measure(
                         raise ValueError(
                             f"Expected {endpoint} bps Opus CBR, got {actual_bps}"
                         )
+                    if body is not None:
+                        body_arms[endpoint] = body.arm(decoded, actual_bps, endpoint)
                     values[endpoint] = [
                         str(actual_bps),
                         *metrics(decoded, f"opus-{endpoint}"),
                     ]
                 opus.extend(values[endpoint])
+            if body is not None:
+                arms["opus_floor"], arms["opus_ceil"] = (
+                    body_arms[e] for e in endpoints
+                )
         elif compare_opus:
-            if (target_bps := int(row[1])) <= OPUS_MAX_BPS:
+            if target_bps <= OPUS_MAX_BPS:
                 decoded, actual_bps = opus_reference(
                     source, folder, target_bps, samples
                 )
+                if body is not None:
+                    arms["opus"] = body.arm(decoded, actual_bps, target_bps)
                 opus = [str(actual_bps), *metrics(decoded, "opus")]
             else:
+                if body is not None:
+                    arms["opus"] = None
                 opus = ["", "", ""]
+        if body is not None:
+            body.rates.append({"kbps": int(name), "arms": arms})
         rows.append([clip.name, *row, *scores, *opus])
     if tuple(int(row[1]) for row in rows) != rates:
         raise ValueError(f"Missing or unexpected bitrate measurements for {clip}")
+    if body is not None:
+        body.reference.clear()
     return rows
 
 
@@ -405,7 +440,31 @@ def main() -> None:
         default=DEFAULT_RATES,
         help="comma-separated nominal LHDC rates in kbps (default: 160 through 1000)",
     )
+    parser.add_argument(
+        "--body-sidecar",
+        nargs=2,
+        type=Path,
+        metavar=("PLAN", "OUTPUT"),
+        help="write fixed 40 ms band moments to a new JSON file with --opus",
+    )
     args = parser.parse_args()
+    bodies: list[BodyCapture | None] = [None] * len(args.clips)
+    if args.body_sidecar:
+        if not args.opus:
+            parser.error("--body-sidecar requires --opus")
+        if __package__:
+            from .body_moments import BodyCapture, load_plan, write_sidecar
+        else:
+            from body_moments import BodyCapture, load_plan, write_sidecar
+
+        plan, output = args.body_sidecar
+        try:
+            bodies = [
+                BodyCapture(p)
+                for p in load_plan(plan, output, args.sample_rate, len(args.clips))
+            ]
+        except (OSError, ValueError) as err:
+            parser.error(str(err))
     opus_fields = []
     if args.opus:
         prefixes = (
@@ -431,7 +490,7 @@ def main() -> None:
         ]
         + opus_fields
     )
-    for clip in args.clips:
+    for clip, body in zip(args.clips, bodies, strict=True):
         with tempfile.TemporaryDirectory() as work:
             writer.writerows(
                 measure(
@@ -444,9 +503,17 @@ def main() -> None:
                     args.opus,
                     bits=args.bits,
                     rates=args.rates,
+                    **({} if body is None else {"body": body}),
                 )
             )
             sys.stdout.flush()
+    if args.body_sidecar:
+        write_sidecar(
+            output,
+            args.sample_rate,
+            args.bits,
+            [body.result() for body in bodies if body is not None],
+        )
 
 
 if __name__ == "__main__":

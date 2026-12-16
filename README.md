@@ -156,6 +156,18 @@ With 44.1 kHz input, `--sample-rate 44100 --opus` reports the lower and upper 5 
 
 This is not native 44.1 kHz Opus: the source and valid LHDC output are resampled once with the same FFmpeg filter, from sample zero, into a common 48 kHz score domain. Less than one 5 ms frame may be dropped to end all three paths at a complete Opus frame. Both metrics then use the same gain and trim 100 ms from each end. The native LHDC diagnostics are unchanged; external LHDC scores can differ slightly from a 44.1 kHz run without `--opus`, which trims before resampling.
 
+### Fixed body windows
+
+Add `--opus --body-sidecar windows.json body.json` to also save low- and high-band error measurements without changing the CSV. Choose the windows before running either codec. The plan lists clips in command-line order, with a unique ID for each clip and one to sixteen bodies per clip. Each body starts at a zero-based stereo sample index in the native source and lasts 40 ms.
+
+```json
+{"schema":1,"native_rate":44100,"clips":[{"id":"A","bodies":[{"id":"B1","start":7056}]}]}
+```
+
+With 44.1 kHz input, both ends of each half-open window are mapped to 48 kHz by rounding up after multiplying by 160/147. The tool rejects windows outside the shared 100 ms trim margins. It reads the aligned packed S24 PCM before the gain or S16 conversion used by the scoring programs. For `--bits 16`, the source is the same truncated master used for scoring.
+
+The JSON records the native and comparison sample positions and the requested and measured frame bitrates. Each arm reports `sxx` (source power), `syy` (decoded power), `sxy_re` and `sxy_im` (real and imaginary parts of conjugate-source × decoded cross-power), and `sse` (error power). Powers are linear FS², measured with a symmetric Hann window and one-sided weights over 300–1500 Hz and 6300–12000 Hz. Mid is half the channel sum; side is half the difference. At 48 kHz there is one Opus arm. At 44.1 kHz the two roles share the same result when their rates coincide; unavailable arms are `null`. The output is a new file, written only after the run succeeds.
+
 ### Transient comparisons
 
 Mark onsets on the original stereo PCM before comparing encoders. Use zero-based sample positions per channel, not byte offsets. Run the first command on each revision with the same master and settings, changing `base` to `trial` for the second run. Use two empty output directories.
