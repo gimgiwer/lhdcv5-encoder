@@ -94,6 +94,120 @@ class MeasureMusicTest(unittest.TestCase):
                     ],
                 )
 
+    def test_vbr20_cli_is_additive_and_requires_cbr_flag(self):
+        for rate in (44100, 48000):
+            snapshots = []
+            for flags in ([], ["--opus"], ["--opus", "--opus-vbr20"]):
+                with (
+                    patch(
+                        "sys.argv",
+                        [
+                            "measure_music",
+                            "--model",
+                            "model",
+                            "--sample-rate",
+                            str(rate),
+                            *flags,
+                            "clip",
+                        ],
+                    ),
+                    patch("measure_music.measure", return_value=[]) as measure,
+                    patch("sys.stdout", new_callable=io.StringIO) as stdout,
+                ):
+                    main()
+                    snapshots.append(stdout.getvalue().encode())
+                    self.assertEqual(
+                        measure.call_args.kwargs.get("compare_vbr20"),
+                        True if len(flags) == 2 else None,
+                    )
+            assert all(row.endswith(b"\r\n") for row in snapshots)
+            self.assertTrue(snapshots[1].startswith(snapshots[0][:-2] + b",opus"))
+            self.assertTrue(
+                snapshots[2].startswith(snapshots[1][:-2] + b",opus_vbr20_status,")
+            )
+            self.assertTrue(
+                snapshots[2].endswith(
+                    b",opus_vbr20_visqol_mono,opus_vbr20_peaq_stereo\r\n"
+                )
+            )
+        with (
+            patch(
+                "sys.argv",
+                ["measure_music", "--model", "model", "--opus-vbr20", "clip"],
+            ),
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            self.assertRaises(SystemExit),
+        ):
+            main()
+        self.assertIn("--opus-vbr20 requires --opus", stderr.getvalue())
+
+    def test_vbr20_keeps_native_source_prefix_and_old_scores(self):
+        from opus_vbr20 import FIELDS, Comparison
+
+        for rate, frames in ((44100, 185), (48000, 202)):
+            native = frames * 240 - 96
+            score_extent = common_48k_samples(native) if rate == 44100 else native
+            input_extent = score_extent if rate == 44100 else frames * 240
+            with tempfile.TemporaryDirectory() as work:
+                folder = Path(work)
+                clip = folder / "test.s24le"
+                clip.write_bytes(bytes((frames * 240 + 37) * 6))
+                (folder / "160.s24le").write_bytes(bytes(native * 6))
+                with (
+                    patch(
+                        "measure_music.subprocess.run",
+                        return_value=subprocess.CompletedProcess(
+                            [], 0, stdout="160,163200,1,1,1,1\n"
+                        ),
+                    ),
+                    patch("measure_music.resample_441"),
+                    patch("measure_music.wav", return_value="ref"),
+                    patch(
+                        "measure_music.external_scores", return_value=["2", "3"]
+                    ) as score,
+                    patch(
+                        "measure_music.opus_reference",
+                        return_value=(Path("cbr"), 163200),
+                    ) as cbr,
+                    patch(
+                        "opus_vbr20.compare", return_value=Comparison("unmatched")
+                    ) as vbr,
+                ):
+                    rows = []
+                    for enabled in (False, True):
+                        rows.extend(
+                            measure(
+                                clip,
+                                folder,
+                                Path("model"),
+                                "visqol",
+                                "peaq",
+                                rate,
+                                True,
+                                rates=(160,),
+                                compare_vbr20=enabled,
+                            )
+                        )
+                    vbr.assert_called_once_with(
+                        folder / "reference-48k.s24le" if rate == 44100 else clip,
+                        folder,
+                        163200,
+                        input_extent,
+                        512000,
+                    )
+                    self.assertEqual(cbr.call_count, 2)
+                    self.assertTrue(
+                        all(
+                            call.args[3:5] == (score_extent, 48000)
+                            for call in score.call_args_list
+                        )
+                    )
+                    self.assertEqual(rows[1][: len(rows[0])], rows[0])
+                    self.assertEqual(
+                        rows[1][len(rows[0]) :],
+                        ["unmatched", "0", *([""] * len(FIELDS))],
+                    )
+
     def test_opus_bracket(self):
         self.assertEqual(opus_bracket(149_940), (148_800, 150_400))
         self.assertEqual(opus_bracket(320_000), (320_000, 320_000))

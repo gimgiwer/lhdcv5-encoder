@@ -156,6 +156,12 @@ With 44.1 kHz input, `--sample-rate 44100 --opus` reports the lower and upper 5 
 
 This is not native 44.1 kHz Opus: the source and valid LHDC output are resampled once with the same FFmpeg filter, from sample zero, into a common 48 kHz score domain. Less than one 5 ms frame may be dropped to end all three paths at a complete Opus frame. Both metrics then use the same gain and trim 100 ms from each end. The native LHDC diagnostics are unchanged; external LHDC scores can differ slightly from a 44.1 kHz run without `--opus`, which trims before resampling.
 
+### Practical Opus 20 ms VBR reference
+
+Add `--opus --opus-vbr20` to append a separate Opus `audio` comparison at 20 ms, using unconstrained VBR. It uses the same source-zero alignment, 48 kHz scoring interval and trim as the 5 ms comparison. The longer packets, encoder mode and rate control differ, so this is not an equal-latency comparison. The existing 5 ms columns and fixed-body JSON are unchanged.
+
+The `opus_vbr20_*` columns include the actual codec payload rate over coded packet time, the signed gap from the measured LHDC rate, packet-size percentiles and Ogg trimming counts. `clip_payload_bps` instead divides those same bytes by unpadded input duration. Neither rate includes Ogg or Bluetooth framing. The tool checks the 20 ms coded duration independently of the shortened final presentation duration, and applies pre-skip and end trim once through Ogg decoding. The initial request may get one rate-only correction. Scores are reported only within the larger of 1,600 bps or 3% of LHDC's actual rate, with no interpolation; rows above the Opus request cap have no VBR result. These are engineering measurements, not listening scores.
+
 ### Fixed body windows
 
 Add `--opus --body-sidecar windows.json body.json` to also save low- and high-band error measurements without changing the CSV. Choose the windows before running either codec. The plan lists clips in command-line order, with a unique ID for each clip and one to sixteen bodies per clip. Each body starts at a zero-based stereo sample index in the native source and lasts 40 ms.

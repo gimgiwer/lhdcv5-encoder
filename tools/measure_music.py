@@ -12,13 +12,18 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     if __package__:
         from .body_moments import BodyCapture
     else:
         from body_moments import BodyCapture
+
+
+class OptionalMeasureArgs(TypedDict, total=False):
+    body: BodyCapture
+    compare_vbr20: bool
 
 
 def score(command: list[str], label: str) -> float:
@@ -258,7 +263,15 @@ def measure(
     bits: int = 24,
     rates: tuple[int, ...] = DEFAULT_RATES,
     body: BodyCapture | None = None,
+    compare_vbr20: bool = False,
 ) -> list[list[str]]:
+    if compare_vbr20:
+        if not compare_opus:
+            raise ValueError("20 ms Opus VBR requires the 5 ms comparison")
+        if __package__:
+            from .opus_vbr20 import compare as vbr20_reference
+        else:
+            from opus_vbr20 import compare as vbr20_reference
     length = clip.stat().st_size
     if length % 6 or length < rate * 6:
         raise ValueError(
@@ -391,6 +404,20 @@ def measure(
                 opus = ["", "", ""]
         if body is not None:
             body.rates.append({"kbps": int(name), "arms": arms})
+        if compare_vbr20:
+            vbr20 = vbr20_reference(
+                reference,
+                folder,
+                target_bps,
+                score_samples if bracket else samples + 96,
+                OPUS_MAX_BPS,
+            )
+            opus.extend(vbr20.csv_fields())
+            opus.extend(
+                metrics(vbr20.decoded, f"opus-vbr20-{name}")
+                if vbr20.decoded is not None
+                else ["", ""]
+            )
         rows.append([clip.name, *row, *scores, *opus])
     if tuple(int(row[1]) for row in rows) != rates:
         raise ValueError(f"Missing or unexpected bitrate measurements for {clip}")
@@ -428,6 +455,11 @@ def main() -> None:
         help="compare 5 ms Opus CBR; at 44.1 kHz resample both paths and bracket the rate",
     )
     parser.add_argument(
+        "--opus-vbr20",
+        action="store_true",
+        help="add a separate practical 20 ms Opus audio VBR reference with --opus",
+    )
+    parser.add_argument(
         "--bits",
         type=int,
         choices=(16, 24),
@@ -448,6 +480,8 @@ def main() -> None:
         help="write fixed 40 ms band moments to a new JSON file with --opus",
     )
     args = parser.parse_args()
+    if args.opus_vbr20 and not args.opus:
+        parser.error("--opus-vbr20 requires --opus")
     bodies: list[BodyCapture | None] = [None] * len(args.clips)
     if args.body_sidecar:
         if not args.opus:
@@ -475,6 +509,16 @@ def main() -> None:
             for prefix in prefixes
             for field in ("encoded_bps", "visqol_mono", "peaq_stereo")
         ]
+    if args.opus_vbr20:
+        if __package__:
+            from .opus_vbr20 import FIELDS as VBR20_FIELDS
+        else:
+            from opus_vbr20 import FIELDS as VBR20_FIELDS
+
+        opus_fields += [
+            f"opus_vbr20_{field}"
+            for field in (*VBR20_FIELDS, "visqol_mono", "peaq_stereo")
+        ]
     writer = csv.writer(sys.stdout)
     writer.writerow(
         [
@@ -491,6 +535,11 @@ def main() -> None:
         + opus_fields
     )
     for clip, body in zip(args.clips, bodies, strict=True):
+        optional: OptionalMeasureArgs = {}
+        if body is not None:
+            optional["body"] = body
+        if args.opus_vbr20:
+            optional["compare_vbr20"] = True
         with tempfile.TemporaryDirectory() as work:
             writer.writerows(
                 measure(
@@ -503,7 +552,7 @@ def main() -> None:
                     args.opus,
                     bits=args.bits,
                     rates=args.rates,
-                    **({} if body is None else {"body": body}),
+                    **optional,
                 )
             )
             sys.stdout.flush()
