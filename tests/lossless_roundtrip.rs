@@ -1500,6 +1500,22 @@ fn capacity_hybrid_promotion_uses_lowest_confirmed_ceiling() {
 }
 
 #[test]
+fn capacity_hybrid_spike_restarts_promotion_with_a_fresh_ceiling() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 1000, true);
+    for _ in 0..300 {
+        ctx.adjust_bitrate_with_capacity(0, 902_400).unwrap();
+    }
+    ctx.adjust_bitrate_with_capacity(1, 902_400).unwrap();
+    assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (400, 0));
+    for _ in 0..300 {
+        ctx.adjust_bitrate_with_capacity(0, 1_102_400).unwrap();
+    }
+    assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (400, 0));
+    ctx.adjust_bitrate_with_capacity(0, 1_102_400).unwrap();
+    assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (1100, 1));
+}
+
+#[test]
 fn capacity_hybrid_filters_a_spike_and_demotes_at_full_backlog_window() {
     let mut ctx = packet_context(LHDC_QUALITY_AUTO, 1000, true);
     for _ in 0..301 {

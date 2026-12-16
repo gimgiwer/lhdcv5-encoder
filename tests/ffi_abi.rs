@@ -74,6 +74,11 @@ extern "C" {
     fn lhdcv5BT_set_max_bitrate(handle: HandleLhdcBt, max_bitrate_inx: u32) -> StatusLhdcBt;
     fn lhdcv5BT_set_min_bitrate(handle: HandleLhdcBt, min_bitrate_inx: u32) -> StatusLhdcBt;
     fn lhdcv5BT_adjust_bitrate(handle: HandleLhdcBt, queue_len: u32) -> StatusLhdcBt;
+    fn lhdcv5BT_adjust_bitrate_with_capacity(
+        handle: HandleLhdcBt,
+        queue_len: u32,
+        capacity_bps: u32,
+    ) -> StatusLhdcBt;
     fn lhdcv5BT_get_bitrate_inx(
         handle: HandleLhdcBt,
         bitrate: u32,
@@ -1440,6 +1445,71 @@ fn ffi_release_timing_under_half_ms_per_5ms_frame() {
             avg_ms < 0.5,
             "release-mode encode too slow: {avg_ms:.4} ms/frame >= 0.5 ms"
         );
+    }
+}
+
+#[test]
+fn ffi_capacity_auto_tracks_every_lossy_frame_size() {
+    // Both rates carry 240 samples. The 64–1400 kbps range spans these channel lengths.
+    for (sr, pair_bps, first, last) in [(44100, 2940, 21, 476), (48000, 3200, 20, 437)] {
+        for bits in [16, 24] {
+            let g = HandleGuard::new();
+            let pcm = pack_pcm(&sine_stereo(1, 240, bits, 440.0, 880.0, 0.3), bits);
+            let params = StreamParams {
+                lossless_enable: false,
+                ..StreamParams::new(sr, bits, false)
+            };
+            let mut out = [0; 1000];
+            // SAFETY: The guard owns the handle. All buffers are disjoint and passed at full size.
+            unsafe {
+                assert_eq!(
+                    lhdcv5BT_init_encoder(g.as_ptr(), sr, bits, LHDC_QUALITY_AUTO, 1000, 10, 0),
+                    LHDC_FRET_SUCCESS
+                );
+                assert_eq!(
+                    lhdcv5BT_set_bitrate_bps(g.as_ptr(), 1_400_000),
+                    LHDC_FRET_SUCCESS
+                );
+                for ch_bytes in (first..=last).rev() {
+                    let capacity = (ch_bytes + 1) * pair_bps;
+                    assert_eq!(
+                        lhdcv5BT_adjust_bitrate_with_capacity(g.as_ptr(), 0, capacity),
+                        LHDC_FRET_SUCCESS
+                    );
+                    let frame_bytes = 2 + 2 * ch_bytes;
+                    let expected = if frame_bytes <= 500 { 2 } else { 1 };
+                    let (mut bytes, mut frames) = (0, 0);
+                    for n in 1..=expected {
+                        assert_eq!(
+                            lhdcv5BT_encode(
+                                g.as_ptr(),
+                                pcm.as_ptr().cast(),
+                                pcm.len() as u32,
+                                out.as_mut_ptr(),
+                                out.len() as u32,
+                                &mut bytes,
+                                &mut frames,
+                            ),
+                            LHDC_FRET_SUCCESS
+                        );
+                        if n < expected {
+                            assert_eq!((bytes, frames), (0, 0));
+                        }
+                    }
+                    assert_eq!(
+                        (bytes, frames),
+                        (frame_bytes * expected, expected),
+                        "{sr} Hz, {bits} bits, {capacity} bps"
+                    );
+                    for frame in
+                        decode_packet(&out[..bytes as usize], frames as usize, &params).unwrap()
+                    {
+                        assert_eq!(frame.ch_len, ch_bytes as usize);
+                        assert!(frame.all_lossy());
+                    }
+                }
+            }
+        }
     }
 }
 
