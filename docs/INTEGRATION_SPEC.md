@@ -74,9 +74,9 @@ int32_t lhdcv5BT_init_encoder(
 );
 ```
 
-AOSP Rust (`aosp/include/lhdcv5BT.h`) and PipeWire (`a2dp-codec-lhdc.c:483`) call the 7-parameter form omitting `frame_duration` and passing `0` in arg 6 (`reserved`). Notice that arg 6 (`0`) collides with the position of `interval` in the 8-arg layout and `is_lossless_enable` in the 7-arg layout. To avoid an ABI break across existing PipeWire builds and new AOSP/PipeWire lossless callers:
-- Keep `lhdcv5BT_init_encoder` on the 7-parameter layout `(handle, sr, bits, bitrate_inx, mtu, interval, is_lossless_enable)` when targeting AOSP Rust / PipeWire, and export `lhdcv5BT_init_encoder_ex(handle, sr, bits, frame_duration, bitrate_inx, mtu, interval, is_lossless_enable)` for `2.5 ms` frames and 8-arg callers.
-- Because `a2dp-codec-lhdc.c` passes `reserved = 0` (`uint32_t`) as its 7th parameter right now, upgrading `reserved` to `is_lossless_enable` is binary-compatible with existing lossy callers (`0` = lossy) and directly enables lossless (`1`) in PipeWire once `a2dp-codec-lhdc.c` is patched.
+The Rust library keeps the seven-argument AOSP/PipeWire ABI: `lhdcv5BT_init_encoder(handle, sr, bits, bitrate_inx, mtu, interval, is_lossless_enable)`. Existing callers pass zero in the reserved seventh slot and stay lossy. Only pass one for a negotiated lossless configuration.
+
+`lhdcv5BT_init_encoder_ex` inserts `frame_duration` before `bitrate_inx`. Unlike the vendor API, the Rust streaming encoder accepts only `50`. Use `lhdcv5BT_get_block_Size` for the actual sample count. At 44.1 kHz, 240 samples take about 5.44 ms.
 
 ### 1.5 `frame_per_packet` calculation for `3-DH5`
 
@@ -110,11 +110,11 @@ In lossy AUTO mode a nonempty queue starts a four-reading window. Each reading c
 
 Queue-only recovery probes one extra byte per channel after four empty readings below LOW or ten at higher rates. With a transport budget the encoder lowers the target immediately when a frame would exceed the budget. It waits for 100 clear readings below LOW or when there is at least 1/12 additional headroom above MID, and 300 otherwise. An increase of more than one payload step over the preceding capacity estimate is capped at that earlier estimate. The current estimate can still lower the target. An upward move from below MID stops at MID first. The packetizer applies changes at packet boundaries.
 
-With lossless enabled, AUTO uses the same queue filter and byte steps while recovering to LOW. At 48 and 96 kHz it waits for 300 clear readings at or above LOW before requesting a supported lossless tier on the next clear tick. At 44.1 kHz AUTO stays lossy and can probe up to one byte per channel below the HIGH frame size.
+With lossless enabled, AUTO uses the same queue filter and byte steps while recovering to LOW. At 48 and 96 kHz it waits for 300 clear readings at or above LOW before requesting a supported lossless tier on the next clear tick. At 44.1 kHz, feedback alone does not promote to lossless. AUTO can probe up to one byte per channel below the HIGH frame size. With lossless enabled, `lhdcv5BT_set_bitrate_bps` can still activate a supported HIGH target without leaving AUTO. Check `lhdcv5BT_get_lossless_status` for the active mode rather than the rounded bitrate: at 44.1 kHz S16, both 899,999 and 900,000 bit/s report 900 kbps. Individual channels can still fall back to lossy coding.
 
 In active lossless mode a nonempty queue starts a four-reading window. Each reading contributes at most 12 packets. A total of 24 or more switches the target back to LOW on the next tick. Resetting ABR clears both the queue history and the lossless statistics.
 
-When the transport supplies capacity, the clean interval must also fit a full lossless tier on every reading. While waiting, lossy AUTO can use available capacity up to the frame size below HIGH. Promotion is capped at the lowest tier ceiling observed during the clean interval. An active compressed-lossless stream steps down to a fitting tier at the next packet boundary, or falls to lossy when HIGH no longer fits. Budgets below the negotiated minimum are rejected without changing state. Keep RAW on queue-only feedback because raw fallback can be larger than its nominal compressed frame.
+When the transport supplies capacity, the clean interval must also fit a full lossless tier on every reading. While waiting, lossy AUTO can use available capacity up to the frame size below HIGH. Promotion is capped at the lowest tier ceiling observed during the clean interval. An active compressed-lossless stream steps down to a fitting tier at the next packet boundary, or falls to lossy when HIGH no longer fits. A budget below the smallest allowed complete frame, including zero, returns `LHDC_FRET_INVALID_INPUT_PARAM` without changing state. Queue-only feedback does not retain the last capacity limit. Do not retry an infeasible hard cap as a queue-only update. Keep RAW on queue-only feedback because raw fallback can be larger than its nominal compressed frame.
 
 Lossless promotion requires explicit opt-in, a supported format, and room for a complete HIGH frame under both the quality limit and MTU. Only enable it for a receiver known to decode lossless frames. The queue length does not measure available link throughput. If a transport already controls the bitrate, use its controller with the bitrate setters and leave the library's AUTO loop idle.
 
@@ -202,7 +202,9 @@ The [firmware trace](https://github.com/gimgiwer/realme-buds-air8-pro-firmware/b
 
 ### 3.1 Capability negotiation
 
-[Upstream PipeWire’s LHDC v5 source plugin](https://github.com/PipeWire/pipewire/blob/9badfb1aab321279029797b7881e4cb4e87e8493/spa/plugins/bluez5/a2dp-codec-lhdc.c) negotiates only the `LL` low-latency feature, clears the reserved byte and initializes the encoder with `is_lossless = 0`. Replacing the encoder library alone does not activate lossless. The experimental `feat/lhdc5-lossless` branch is separate; its 888-byte (48 kHz) and 1692-byte (96 kHz) encoder MTU gates are source policy, not codec limits.
+[Upstream PipeWire’s LHDC v5 source plugin](https://github.com/PipeWire/pipewire/blob/9badfb1aab321279029797b7881e4cb4e87e8493/spa/plugins/bluez5/a2dp-codec-lhdc.c) negotiates only the `LL` low-latency feature, clears the reserved byte and initializes the encoder with `is_lossless = 0`. It also registers no `.abr_process` callback. Replacing the library alone enables neither lossless nor queue-driven adaptation. The experimental `feat/lhdc5-lossless` branch is separate; its 888-byte (48 kHz) and 1692-byte (96 kHz) encoder MTU gates are source policy, not codec limits.
+
+The [PipeWire media sink](https://github.com/PipeWire/pipewire/blob/9badfb1aab321279029797b7881e4cb4e87e8493/spa/plugins/bluez5/media-sink.c#L844-L885) passes unsent bytes to a codec's feedback callback. The Rust [AUTO controller](#rust-auto-policy) needs queued packets. Supply a separate estimate of usable LHDC bit/s after transport overhead for capacity feedback. Use one controller per stream and report each measurement once.
 
 A lossless-aware source must opt in as well as verify the receiver: select mutually supported rate/depth and lossless flags, leave unsupported AR/JAS/META/LARC features clear, and budget a complete frame at the selected tier. Keep RAW disabled for the initial test. RAW uses separate length-based framing and can require a larger packet than compressed lossless. Do not infer a lossless tier from the peer’s lossy bitrate field.
 
