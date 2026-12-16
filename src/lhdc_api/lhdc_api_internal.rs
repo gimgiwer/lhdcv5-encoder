@@ -911,6 +911,22 @@ pub fn lhdcv5_encoder_encode(
     written_bytes: &mut u32,
     out_frames: &mut u32,
 ) -> Result<()> {
+    lhdcv5_encoder_encode_output(
+        lhdc,
+        in_0,
+        PacketOutput::initialized(out),
+        written_bytes,
+        out_frames,
+    )
+}
+
+pub(super) fn lhdcv5_encoder_encode_output(
+    lhdc: &mut Parameters,
+    in_0: &[u8],
+    out: PacketOutput<'_>,
+    written_bytes: &mut u32,
+    out_frames: &mut u32,
+) -> Result<()> {
     let ch_num: u32 = 2;
     let mut out_frames_cnt: u32 = 0;
     let mut encoded_bytes: i32 = 0;
@@ -992,7 +1008,7 @@ pub fn lhdcv5_encoder_encode(
     if item_cnt as u32 >= lhdc.frame_per_packet {
         out_frames_cnt = item_cnt as u32;
         enc_bytes_cnt = cbuf.len() as _;
-        cbuf.get(&mut out[0..cbuf.len()]);
+        cbuf.get_output(out.prefix(cbuf.len()));
     }
     if encoded_bytes != encoded_frame_size && !lhdc.lhdc_enc.last_frame_is_raw {
         warn!(

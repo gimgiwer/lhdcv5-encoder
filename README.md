@@ -79,7 +79,9 @@ Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `
 
 ### C ABI overview
 
-`include/lhdcv5BT.h` supports PipeWire's seven-argument init layout and exposes lossless extensions:
+[`include/lhdcv5BT.h`](include/lhdcv5BT.h) documents handle lifetime and buffer requirements. Serialize calls on each handle and do not use it after freeing it. Handle creation tries to register a global Rust logger using `RUST_LOG` and `RUST_LOG_STYLE`; an existing logger is left in place.
+
+The header supports PipeWire's seven-argument init layout and exposes lossless extensions:
 
 - `lhdcv5BT_init_encoder` uses the 7-parameter AOSP/PipeWire layout and interprets the 7th slot (`is_lossless_enable`) directly (`0` preserves lossy-only encoding).
 - `lhdcv5BT_init_encoder_ex` takes eight arguments, with `frame_duration` before `bitrate_inx`. Do not use the unsuffixed Rust symbol with Savitech's eight-argument signature. The streaming encoder accepts only `frame_duration = 50`. A 240-sample frame lasts 5 ms at 48 kHz and about 5.44 ms at 44.1 kHz. The nominal packet interval can be 10 or 20 ms.
@@ -96,7 +98,7 @@ Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `
 - **Perceptual lossy engine (`src/lhdc_enc/perceptual.rs`)**: Replaces AOSP's coarse bit-allocation heuristic with physical-Hz Bark scaling, asymmetric spreading, ISO 226/Terhardt ATH, SFM tonality, temporal post-masking, transient boost, stack beam-search ADM (`beam_width = 16`), exact `arith::Encoder` rate-control bisection, dynamic bandwidth cutoff below 320 kbps, and overflow-free 1-bit refinement. Across 156 configs (`44.1/48/96 kHz`, `16/24-bit`, `160–1000 kbps`) vs AOSP baseline: mean `+4.96 dB` G_SNR, `+1.18 dB` SEG_SNR, `-1.38 dB` NMR (`+16.52 dB` G_SNR on `48 kHz` 800–1000 kbps; `+7.84 dB` SEG_SNR / `-10.16 dB` NMR on `96 kHz / 24-bit`; up to `+35 dB` over Savitech's ARM64 binary on full-scale white noise). Peak release encode time stays at `328.64 µs` per 5 ms frame (`96 kHz / 24-bit / 1000 kbps`).
 - **Continuous bitrate control (`lhdcv5BT_set_bitrate_bps`)**: Removes AOSP's fixed 500 → 900 kbps table gap (`600/700/800 kbps` and arbitrary bps targets work directly) and applies changes at packet boundaries. [Upstream PipeWire](docs/INTEGRATION_SPEC.md#31-capability-negotiation) needs a separate feedback hook for automatic rate changes.
 - **Compressed `LLESS` + `LLESS_RAW` + TDAC recovery**: Implements Savitech's compressed LPC/Rice/range-coder lossless frames, uncompressed `LLESS_RAW` fallback, 13-bit v2 headers up to `6.4 Mbps`, `AbrVbrState` hybrid switching, and `lpc_mode = 1` TDAC crossfades across `lossy -> lossless` transitions.
-- **Panic-free C ABI**: Validates aligned pointers and buffer bounds (`LHDC_FRET_BUF_NOT_ENOUGH = -11` without mutating queued frames) while keeping drop-in PipeWire compatibility (`HAVE_LHDCV5_LOSSLESS` / `HAVE_LHDCV5_BITRATE_BPS`).
+- **C ABI checks**: Rejects null required pointers, misaligned handles, and overlapping PCM and packet buffers. A short buffer returns `LHDC_FRET_BUF_NOT_ENOUGH` (`-11`) without changing queued frames or signal history. The caller must still supply live handles and valid allocations.
 
 ## Stereo and spectral masking
 

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::lhdc_api::*;
+use std::mem::MaybeUninit;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 #[allow(non_camel_case_types)]
@@ -93,9 +94,11 @@ unsafe fn write_scalar<T>(out: *mut T, value: T) -> std::result::Result<(), STAT
 
 /// # Safety
 ///
-/// `handle`, `in_pcm`, `out_buf`, `written_bytes`, and `written_frames` must
-/// either be null (returning an error code) or point to valid storage of at
-/// least `in_pcm_len` / `out_buf_len` / `sizeof(u32)` bytes respectively.
+/// A non-null `handle` must be live and exclusively accessible. Non-null
+/// buffers must be valid for the declared lengths in single allocations.
+/// PCM must be initialized and readable; output may be uninitialized, but
+/// must be writable and accessible only through this call until it returns.
+/// Non-null counters must point to writable `u32`-sized storage.
 unsafe fn encode_ffi_common(
     handle: HANDLE_LHDC_BT,
     in_pcm: *const u8,
@@ -128,14 +131,16 @@ unsafe fn encode_ffi_common(
         return LHDC_FRET_INVALID_INPUT_PARAM;
     }
 
-    // SAFETY: `in_pcm` and `out_buf` are non-null, <= isize::MAX, and non-overlapping.
+    // SAFETY: The ranges are non-null, bounded and disjoint. The caller
+    // provides initialized PCM and exclusive writable output storage.
     let pcm = unsafe { from_raw_parts(in_pcm, in_pcm_len) };
-    // SAFETY: `out_buf` is non-null, <= isize::MAX, and disjoint from `in_pcm`.
-    let out = unsafe { from_raw_parts_mut(out_buf, out_buf_len) };
+    // SAFETY: MaybeUninit<u8> permits the caller's unwritten output bytes.
+    let out = unsafe { from_raw_parts_mut(out_buf.cast::<MaybeUninit<u8>>(), out_buf_len) };
 
     let mut out_bytes_val: u32 = 0;
     let mut out_frames_val: u32 = 0;
-    let status = to_lhdc_fret(cb.enc_process(pcm, out, &mut out_bytes_val, &mut out_frames_val));
+    let status =
+        to_lhdc_fret(cb.enc_process_uninit(pcm, out, &mut out_bytes_val, &mut out_frames_val));
 
     // Write scalars from locals after encoding to prevent aliasing UB if pointers coincide.
     if let Err(e) = unsafe { write_scalar(written_bytes, out_bytes_val) } {
@@ -362,8 +367,9 @@ pub unsafe extern "C" fn lhdcv5_enc_ffi_get_block_size(
 /// `handle` must be a value previously returned by `lhdcv5_enc_ffi_get_handle`,
 /// and not yet released by `lhdcv5_enc_ffi_free_handle`. `written_bytes` and
 /// `written_frames` must be valid writable pointers.
-/// `in_pcm` must point to at least `in_pcm_len` readable bytes, `out_buf` must
-/// point to at least `out_buf_len` writable bytes, and the regions must not overlap.
+/// PCM must point to `in_pcm_len` initialized bytes; output must point to
+/// `out_buf_len` exclusively writable bytes, which need not be initialized.
+/// Each buffer must be within one allocation, and they must not overlap.
 #[no_mangle]
 pub unsafe extern "C" fn lhdcv5_enc_ffi_encode(
     handle: HANDLE_LHDC_BT,
@@ -522,9 +528,11 @@ pub unsafe extern "C" fn lhdcv5BT_init_encoder_ex(
 
 /// # Safety
 ///
-/// `handle`, `p_in_pcm`, `p_out_buf`, `p_out_bytes`, and `p_out_frames` must
-/// be valid, with `p_in_pcm` and `p_out_buf` disjoint over `pcm_bytes` /
-/// `out_buf_bytes`.
+/// `handle` must be live and exclusively accessible. PCM must point to
+/// `pcm_bytes` initialized readable bytes. Output must point to `out_buf_bytes`
+/// exclusively writable bytes, which need not be initialized. Each buffer
+/// must be within one allocation, and they must not overlap. Both counters
+/// must point to writable `u32`-sized storage.
 #[no_mangle]
 pub unsafe extern "C" fn lhdcv5BT_encode(
     handle: HANDLE_LHDC_BT,

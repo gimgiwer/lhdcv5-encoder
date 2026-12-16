@@ -5,6 +5,7 @@ use common::signals::{frame_ch, sine_stereo, white_noise};
 use common::vectors::pack_pcm;
 use lhdcv5 as _;
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::time::Instant;
 
@@ -752,6 +753,76 @@ fn ffi_encode_aliasing_and_overlap_guards() {
         );
         assert_eq!(scalar, 1);
     }
+}
+
+#[test]
+fn ffi_writes_only_the_emitted_prefix_of_uninitialized_output() {
+    // At 48 kHz, LOW emits two 252-byte frames for a 10 ms packet.
+    const PACKET_BYTES: usize = 504;
+    const GUARD_BYTES: usize = 32;
+    let g = HandleGuard::new();
+    let pcm = pack_pcm(&sine_stereo(2, 240, 16, 1000.0, 2300.0, 0.5), 16);
+    let mut out = [MaybeUninit::<u8>::uninit(); PACKET_BYTES + GUARD_BYTES];
+    out[PACKET_BYTES..].fill(MaybeUninit::new(0xA5));
+    let out_ptr = out.as_mut_ptr().cast::<u8>();
+
+    // SAFETY: The guard owns this live handle; the parameters below configure it.
+    assert_eq!(
+        unsafe {
+            lhdcv5BT_init_encoder(
+                g.as_ptr(),
+                LHDC_SR_48000HZ,
+                LHDCBT_SMPL_FMT_S16,
+                LHDC_QUALITY_LOW,
+                PACKET_BYTES as u32,
+                10,
+                0,
+            )
+        },
+        LHDC_FRET_SUCCESS
+    );
+
+    let encode = |frame: usize, cap: usize| {
+        let input = &pcm[frame * 960..(frame + 1) * 960];
+        let (mut bytes, mut frames) = (u32::MAX, u32::MAX);
+        // SAFETY: Input, output and counters are live, disjoint allocations;
+        // cap fits out, and the handle is reused only after each call returns.
+        let status = unsafe {
+            lhdcv5BT_encode(
+                g.as_ptr(),
+                input.as_ptr().cast(),
+                input.len() as u32,
+                out_ptr,
+                cap as u32,
+                &mut bytes,
+                &mut frames,
+            )
+        };
+        (status, bytes, frames)
+    };
+
+    assert_eq!(encode(0, 0), (LHDC_FRET_SUCCESS, 0, 0));
+    assert_eq!(
+        encode(1, PACKET_BYTES - 1),
+        (LHDC_FRET_BUF_NOT_ENOUGH, 0, 0)
+    );
+    let (status, bytes, frames) = encode(1, PACKET_BYTES + GUARD_BYTES);
+    assert_eq!((status, bytes, frames), (LHDC_FRET_SUCCESS, 504, 2));
+
+    // SAFETY: The successful call initialized the reported 504-byte prefix.
+    let packet = unsafe { std::slice::from_raw_parts(out_ptr, bytes as usize) };
+    let params = StreamParams {
+        sr: LHDC_SR_48000HZ,
+        bps: 16,
+        interval: 50,
+        raw_mode: false,
+        lossless_enable: false,
+    };
+    assert_eq!(decode_packet(packet, 2, &params).unwrap().len(), 2);
+
+    // SAFETY: The test initialized the guard bytes before the call.
+    let guard = unsafe { std::slice::from_raw_parts(out_ptr.add(PACKET_BYTES), GUARD_BYTES) };
+    assert_eq!(guard, [0xA5; GUARD_BYTES]);
 }
 
 #[test]

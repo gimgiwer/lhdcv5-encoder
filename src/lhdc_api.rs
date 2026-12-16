@@ -16,8 +16,10 @@
 pub mod cirbuf;
 pub mod lhdc_api_internal;
 
+use cirbuf::PacketOutput;
 use lhdc_api_internal::*;
 use log::{error, info};
+use std::mem::MaybeUninit;
 
 pub type lhdc_log_level = u32;
 pub const LHDC_LOGMGR_LEVEL_DEBUG_NO_LOG: lhdc_log_level = 256;
@@ -489,9 +491,29 @@ impl Context {
         written: &mut u32,
         out_frames: &mut u32,
     ) -> Result<()> {
+        self.enc_process_output(pcm, PacketOutput::initialized(out), written, out_frames)
+    }
+
+    pub(crate) fn enc_process_uninit(
+        &mut self,
+        pcm: &[u8],
+        out: &mut [MaybeUninit<u8>],
+        written: &mut u32,
+        out_frames: &mut u32,
+    ) -> Result<()> {
+        self.enc_process_output(pcm, PacketOutput::writable(out), written, out_frames)
+    }
+
+    fn enc_process_output(
+        &mut self,
+        pcm: &[u8],
+        out: PacketOutput<'_>,
+        written: &mut u32,
+        out_frames: &mut u32,
+    ) -> Result<()> {
         match self.enc_type {
             1 => {
-                lhdcv5_encoder_encode(&mut self.enc, pcm, out, written, out_frames)?;
+                lhdcv5_encoder_encode_output(&mut self.enc, pcm, out, written, out_frames)?;
             }
             _ => {
                 error!("Invalid encode type ({})!", self.enc_type);

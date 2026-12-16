@@ -161,6 +161,12 @@ typedef int32_t STATUS_LHDC_BT;
 #define LHDCV5_FRET_ERROR LHDC_FRET_ERROR
 #define LHDCV5_FRET_BUF_NOT_ENOUGH LHDC_FRET_BUF_NOT_ENOUGH
 
+/*
+ * Use only live handles from lhdcv5BT_get_handle. Serialize all calls on a
+ * handle, including getters, encode, reinitialization and free. Free it once.
+ * Checks for null and alignment cannot establish that a handle is still live.
+ * Pass writable storage for output arguments.
+ */
 int32_t lhdcv5BT_get_handle(uint32_t version, HANDLE_LHDC_BT *handle);
 
 int32_t lhdcv5BT_free_handle(HANDLE_LHDC_BT handle);
@@ -180,6 +186,14 @@ int32_t lhdcv5BT_init_encoder_ex(HANDLE_LHDC_BT handle, uint32_t sampling_freq,
                                  uint32_t bitrate_inx, uint32_t mtu, uint32_t interval,
                                  uint32_t is_lossless_enable);
 
+/*
+ * Encode borrows both buffers until it returns. Keep initialized PCM unchanged
+ * and keep the output buffer exclusively writable for the full declared
+ * lengths. Each buffer must be within one allocation, and the two must not
+ * overlap. Use separate writable counters outside both buffers to keep both
+ * results. Output may be uninitialized. On success, read only the packet prefix
+ * reported in p_out_bytes.
+ */
 int32_t lhdcv5BT_encode(HANDLE_LHDC_BT handle, void *p_in_pcm, uint32_t pcm_bytes,
                         uint8_t *p_out_buf, uint32_t out_buf_bytes, uint32_t *p_out_bytes,
                         uint32_t *p_out_frames);
