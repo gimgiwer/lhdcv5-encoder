@@ -1309,6 +1309,89 @@ fn packet_mtu_rejects_shrink_that_strands_buffered_audio() {
 }
 
 #[test]
+fn packet_mtu_growth_must_fit_newly_available_raw_fallback() {
+    let params = StreamParams::new(48_000, 24, true);
+    let noise = white_noise(1, 240, 24, 1600);
+    let pcm = pack_pcm(&noise, 24);
+    for (mtu, pending, accepted, size) in [
+        (1441, false, true, 628),
+        (1442, false, false, 628),
+        (1755, false, false, 628),
+        (1756, false, true, 1756),
+        (1442, true, true, 628),
+    ] {
+        let mut ctx = Context::new(LHDC_VERSION_1).unwrap();
+        ctx.init_encoder_ex(48_000, 24, LHDC_QUALITY_HIGH, LHDC_FRAME_5MS, 665, 10, true)
+            .unwrap();
+        ctx.set_lossless_raw_enable(!pending).unwrap();
+        ctx.reset_abr().unwrap();
+        assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (500, 1));
+
+        let mut out = [0; 1756];
+        let (mut bytes, mut frames) = (0, 0);
+        ctx.enc_process(&[0; 1440], &mut out, &mut bytes, &mut frames)
+            .unwrap();
+        assert_eq!((bytes, frames), (0, 0));
+        if pending {
+            ctx.set_lossless_raw_enable(true).unwrap();
+        }
+        // A 1442-byte RAW frame needs another 314 bytes for the buffered frame.
+        assert_eq!(ctx.set_current_mtu(mtu).is_ok(), accepted, "MTU {mtu}");
+        ctx.enc_process(&pcm, &mut out[..size], &mut bytes, &mut frames)
+            .unwrap();
+        assert_eq!((bytes as usize, frames), (size, 2));
+        let decoded = decode_packet(&out[..size], 2, &params).unwrap();
+        for ch in &decoded[0].channels {
+            assert_eq!(ch.pcm.as_deref(), Some(&[0; 240][..]));
+        }
+        if size == 1756 {
+            assert!(decoded[1].all_raw());
+            for (i, ch) in decoded[1].channels.iter().enumerate() {
+                assert_eq!(ch.pcm.as_deref().unwrap(), frame_ch(&noise, 240, 0, i));
+            }
+        } else {
+            assert!(decoded[1].all_lossy());
+        }
+        if !accepted {
+            ctx.set_current_mtu(mtu).unwrap();
+        }
+        if mtu >= 1442 {
+            ctx.enc_process(&pcm, &mut out[..1442], &mut bytes, &mut frames)
+                .unwrap();
+            assert_eq!((bytes, frames), (1442, 1));
+            let raw = decode_packet(&out[..1442], 1, &params).unwrap();
+            assert!(raw[0].all_raw());
+            for (i, ch) in raw[0].channels.iter().enumerate() {
+                assert_eq!(ch.pcm.as_deref().unwrap(), frame_ch(&noise, 240, 0, i));
+            }
+        }
+    }
+}
+
+#[test]
+fn packet_capacity_recovers_when_lossless_disable_removes_raw() {
+    let mut ctx = packet_context(LHDC_QUALITY_HIGH, 1200, true);
+    ctx.set_lossless_raw_enable(true).unwrap();
+    let (mut bytes, mut frames) = (0, 0);
+    ctx.enc_process(&[0; 960], &mut [0; 1200], &mut bytes, &mut frames)
+        .unwrap();
+    assert_eq!((bytes, frames), (564, 1));
+    ctx.set_lossless_enable(false).unwrap();
+    assert_eq!((ctx.last_bitrate(), ctx.lossless_raw_enabled()), (900, 0));
+    assert!(packet(&mut ctx, 1200).unwrap().is_empty());
+    let wire = packet(&mut ctx, 1200).unwrap();
+    assert_eq!(wire.len(), 1128);
+    let params = StreamParams {
+        lossless_enable: false,
+        ..StreamParams::new(48_000, 16, false)
+    };
+    assert!(decode_packet(&wire, 2, &params)
+        .unwrap()
+        .iter()
+        .all(DecodedFrame::all_lossy));
+}
+
+#[test]
 fn packet_retry_preserves_lossy_overlap_and_masking() {
     let mut ctx = packet_context(7, 1000, false);
     let mut control = packet_context(7, 1000, false);

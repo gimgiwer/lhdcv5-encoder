@@ -317,7 +317,7 @@ fn update_packet_size(handle: &mut Parameters) -> Result<()> {
         error!("Invalid AVDTP MTU ({})!", handle.host_mtu_size);
         return Err(Error::CodecNotReady);
     }
-    let frame_bytes = handle.max_frame_bytes() as u32;
+    let frame_bytes = handle.max_frame_bytes(handle.host_mtu_size) as u32;
     if frame_bytes == 0 || handle.max_frame_per_interval == 0 {
         return Err(Error::CodecNotReady);
     }
@@ -570,13 +570,13 @@ impl Parameters {
             })
     }
 
-    fn max_frame_bytes(&self) -> usize {
+    fn max_frame_bytes(&self, mtu: u32) -> usize {
         let enc = &self.lhdc_enc;
         let normal = self.encoded_frame_size as usize;
         if enc.lossless_on && enc.lossless_raw {
             if let Some(ll) = &enc.lossless_enc {
                 let raw = 2 + 2 * ll.raw_channel_bytes();
-                if raw <= self.host_mtu_size as usize {
+                if raw <= mtu as usize {
                     return normal.max(raw);
                 }
             }
@@ -723,10 +723,8 @@ impl Parameters {
             return Ok(());
         }
         if !active {
+            self.set_lossless_raw_enable(false);
             self.set_lossless_on(false);
-            self.abr.is_lless_raw = 0;
-            self.lhdc_enc.lossless_raw = false;
-            self.pending_lossless_raw = None;
         } else if self.quality_status != LHDC_ENC_IN_QUALITY_AUTO
             && cur_inx >= LHDC_ENC_IN_QUALITY_HIGH
         {
@@ -772,8 +770,10 @@ impl Parameters {
         if !(LHDC_ENC_IN_MTU_MIN..=LHDC_ENC_IN_MTU_MAX).contains(&mtu) {
             return Err(Error::InvalidInputParam);
         }
+        // Keep room for an admitted RAW frame or one enabled by the new MTU.
         if !self.input_cbuf.is_empty()
-            && self.input_cbuf.len() + self.max_frame_bytes() > mtu as usize
+            && self.input_cbuf.len() + self.max_frame_bytes(mtu.max(self.host_mtu_size))
+                > mtu as usize
         {
             return Err(Error::CodecNotReady);
         }
@@ -1006,7 +1006,7 @@ pub(super) fn lhdcv5_encoder_encode_output(
         }
     }
     // A retry must see the same MDCT overlap, masking and predictor history.
-    let max_frame = lhdc.max_frame_bytes();
+    let max_frame = lhdc.max_frame_bytes(lhdc.host_mtu_size);
     let cbuf = &lhdc.input_cbuf;
     let will_flush = cbuf.item_count() + 1 >= lhdc.frame_per_packet as usize;
     if cbuf.empty_len() < max_frame || (will_flush && out.len() < cbuf.len() + max_frame) {

@@ -108,7 +108,7 @@ Disassembly of `lhdcv5_encoder_init` (`0x134e0..0x13760` in `liblhdcv5.so`) give
 
 ### Rust AUTO policy
 
-The Rust packetizer divides the encoder MTU by the largest possible frame, including its two-byte header and any enabled RAW fallback that fits. The packet interval limits the number of frames. An MTU increase does not extend a packet already being assembled. A decrease can shorten it but must leave room for the queued frames and the next frame. The formulas in section 1.5 and the transitions below describe the vendor implementation.
+The Rust packetizer divides the encoder MTU by the largest possible frame, including its two-byte header and any enabled RAW fallback that fits. The packet interval limits the number of frames. An MTU change can shorten a packet in progress but cannot add frames to it. The new MTU must fit the queued bytes plus the largest next frame allowed by either MTU. With 314 bytes queued and RAW enabled at 48 kHz S24, raising the MTU from 665 to 1442 bytes would allow a 1442-byte RAW frame. The setter rejects that increase until the packet drains. An MTU of 1756 bytes fits both frames. The formulas in section 1.5 and the transitions below describe the vendor implementation.
 
 In lossy AUTO mode a nonempty queue starts a four-reading window. Each reading contributes at most three packets. On the next call a sum below four leaves the target unchanged, four through eight reduces it by 20%, and nine or more selects the recovery floor. The negotiated minimum still applies. A single spike cancels upward probing without forcing a downshift.
 
