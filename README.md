@@ -223,4 +223,4 @@ Regenerating `tools/vectors/` via `tools/oracle_encode.py --generate-vectors` co
 
 ## License
 
-Licensed under GNU GPL v3.0 or later ([LICENSE](LICENSE)). Upstream AOSP-derived files keep their Apache-2.0 notices and `src/kiss_fft.rs` retains its BSD-3-Clause notice; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+Licensed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)). Alternative or commercial licensing terms are available upon request for portions owned by the project author. Please contact [gimgiwer](https://github.com/gimgiwer). Upstream AOSP-derived files keep their Apache-2.0 notices and `src/kiss_fft.rs` retains its BSD-3-Clause notice; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
