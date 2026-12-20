@@ -1183,7 +1183,7 @@ pub(super) fn adjust_with_capacity(
     // The transport supplies the usable budget after reserving its own overhead.
     let budget = u64::from(capacity_bps) * u64::from(lhdc.samples_per_frame)
         / (8 * u64::from(lhdc.sample_rate));
-    if lhdc.abr.is_lless_on != 1 && lhdc.pending_lossless_on != Some(true) {
+    if !lhdc.lossless_on_next_packet() {
         return adjust_lossy(lhdc, queue_len, Some(budget));
     }
 
@@ -1192,7 +1192,7 @@ pub(super) fn adjust_with_capacity(
     let ceiling = lhdc
         .ceiling_for_bytes(budget)
         .filter(|&i| i >= LHDC_ENC_IN_QUALITY_HIGH);
-    if let Some(ceiling) = ceiling.filter(|_| lhdc.pending_lossless_on != Some(false)) {
+    if let Some(ceiling) = ceiling {
         if lhdc.target_bitrate_bps > lhdc.target_table()[ceiling as usize] * 1000 {
             lhdcv5_encoder_set_target_bitrate_inx(lhdc, ceiling)?;
             lhdc.abr.reset_vbr_up_counters();

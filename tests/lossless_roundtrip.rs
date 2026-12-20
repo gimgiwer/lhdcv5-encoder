@@ -2171,6 +2171,42 @@ fn capacity_hybrid_demotes_tiers_without_exceeding_frame_budget() {
 }
 
 #[test]
+fn capacity_recovery_waits_after_a_queued_lossless_demotion() {
+    let run = |before_flush| {
+        let mut ctx = packet_context(LHDC_QUALITY_AUTO, 1200, true);
+        for _ in 0..301 {
+            ctx.adjust_bitrate_with_capacity(0, 902_400).unwrap();
+        }
+        assert!(packet(&mut ctx, 1200).unwrap().is_empty());
+        ctx.adjust_bitrate_with_capacity(0, 323_200).unwrap();
+        assert_eq!((ctx.last_bitrate(), ctx.lossless_status()), (320, 1));
+
+        if before_flush {
+            ctx.adjust_bitrate_with_capacity(12, 1_102_400).unwrap();
+        }
+        let old = packet(&mut ctx, 1200).unwrap();
+        assert_eq!(old.len(), 1128);
+        if !before_flush {
+            ctx.adjust_bitrate_with_capacity(12, 1_102_400).unwrap();
+        }
+        assert_eq!(ctx.last_bitrate(), 320);
+        for _ in 0..3 {
+            assert!(packet(&mut ctx, 1200).unwrap().is_empty());
+        }
+        let new = packet(&mut ctx, 1200).unwrap();
+        assert_eq!((ctx.lossless_status(), new.len()), (0, 808));
+        for _ in 0..100 {
+            ctx.adjust_bitrate_with_capacity(0, 1_102_400).unwrap();
+            assert_eq!(ctx.last_bitrate(), 320);
+        }
+        ctx.adjust_bitrate_with_capacity(0, 1_102_400).unwrap();
+        assert_eq!(ctx.last_bitrate(), 500);
+        (old, new)
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
 fn capacity_hybrid_rejects_raw_mode_before_mutating_the_rate() {
     let mut ctx = packet_context(LHDC_QUALITY_AUTO, 1000, true);
     ctx.set_lossless_raw_enable(true).unwrap();
