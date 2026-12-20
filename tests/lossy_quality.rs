@@ -964,8 +964,12 @@ fn capture_baseline_lossy_quality_table() {
                     );
                 }
 
-                if sr == 48000 && kbps >= 600 && sig_name == "broadband_music_synth" {
+                if sr == 48000 && sig_name == "broadband_music_synth" {
                     let floor = match (bits, kbps) {
+                        (16 | 24, 160) => 18.3,
+                        (16 | 24, 256) => 26.05,
+                        (16 | 24, 400) => 35.5,
+                        (16 | 24, 500) => 41.0,
                         (16, 600) => 46.7,
                         (16, 800) => 58.8,
                         (16, 1000) => 69.7,

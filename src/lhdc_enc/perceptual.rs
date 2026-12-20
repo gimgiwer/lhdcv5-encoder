@@ -441,13 +441,13 @@ fn measure_band_energies_and_sfm(
     feat
 }
 
-/// Applies asymmetric Bark spreading, ISO 226 ATH, and cross-frame post-masking.
+/// Applies Bark spreading and ATH. Returns whether post-masking history is usable.
 fn compute_bark_masking(
     ws: &PerceptualWorkspace,
     feat: &BandFeatures,
     ch_state: &mut ChannelState,
     out_t_final_db: &mut [f32; MAX_BANDS],
-) {
+) -> bool {
     const SPL_REF: f32 = 96.0;
     let active = ws.active_bands;
     let is_transient = if ch_state.has_prev_frame {
@@ -456,6 +456,7 @@ fn compute_bark_masking(
         false
     };
 
+    let use_history = ch_state.has_prev_frame && !is_transient;
     for (dst, out_slot) in out_t_final_db.iter_mut().enumerate().take(active) {
         let mut excit = 0.0f64;
         for src in 0..active {
@@ -480,7 +481,7 @@ fn compute_bark_masking(
         };
         let t_mask = 10.0 * (excit.max(1e-30) as f32).log10() + SPL_REF - off;
         let t_spatial = t_mask.max(ws.band_ath_db[dst]);
-        let t_post = if ch_state.has_prev_frame && !is_transient {
+        let t_post = if use_history {
             ch_state.prev_band_energy[dst] - 12.0
         } else {
             -120.0
@@ -490,6 +491,7 @@ fn compute_bark_masking(
     }
     ch_state.prev_total_energy = feat.total_energy as f32;
     ch_state.has_prev_frame = true;
+    use_history
 }
 
 struct PerceptualTargets {
@@ -641,26 +643,29 @@ fn use_low_rate_shaping(ebuffer: &EncoderWorkspace) -> bool {
 }
 
 /// Computes perceptual `target_sft` (in Q8 octaves) and band importance weights
-/// for `0..active_bands`.
+/// for `0..active_bands`, plus whether the channel has usable masking history.
 fn compute_perceptual_target(
     ws: &PerceptualWorkspace,
     ebuffer: &mut EncoderWorkspace,
     channel: usize,
     bpb: f32,
     strength: f32,
-) -> PerceptualTargets {
+) -> (PerceptualTargets, bool) {
     let seg = &ebuffer.segment_setting;
     let pixel_num = ebuffer.pixel_num as usize;
     let raw_mdct = &ws.raw_mdct[channel][..pixel_num];
     if ws.active_bands == 0 {
-        return PerceptualTargets {
-            target_sft: [0.0; MAX_BANDS],
-            weights: [0.0; MAX_BANDS],
-        };
+        return (
+            PerceptualTargets {
+                target_sft: [0.0; MAX_BANDS],
+                weights: [0.0; MAX_BANDS],
+            },
+            false,
+        );
     }
     let feat = measure_band_energies_and_sfm(ws, seg, raw_mdct, pixel_num);
     let mut t_final_db = [0.0f32; MAX_BANDS];
-    compute_bark_masking(
+    let use_history = compute_bark_masking(
         ws,
         &feat,
         &mut ebuffer.fdata_ch_buffer[channel],
@@ -673,7 +678,7 @@ fn compute_perceptual_target(
     if use_low_rate_shaping(ebuffer) && strength > 0.25 {
         protect_weak_treble(&mut targets, &feat, seg);
     }
-    targets
+    (targets, use_history)
 }
 
 #[derive(Clone, Copy)]
@@ -1453,6 +1458,7 @@ struct WinnerParams {
     cutoff: usize,
     symbol_flag: u8,
     init_bn_wire: i32,
+    spare: i32,
 }
 
 /// Binary-searches `offset_size in lo_off..=511` for the finest quantization step
@@ -1505,6 +1511,7 @@ fn bisect_offset_size(
                     cutoff,
                     symbol_flag: flag,
                     init_bn_wire: bn,
+                    spare: enc_pixel_size_bits - bits,
                 });
                 hi = mid - 1;
                 continue;
@@ -1513,6 +1520,16 @@ fn bisect_offset_size(
         lo = mid + 1;
     }
     search
+}
+
+fn refined_magnitude(sample: u32, q: u32, level_q30: u64, spare: &mut i32) -> f64 {
+    let value = f64::from(q);
+    if q == 0 || *spare <= 0 {
+        return value;
+    }
+    *spare -= 1;
+    let down = u64::from(sample) * level_q30 < (u64::from(q) << 30);
+    value + if down { -0.25 } else { 0.25 }
 }
 
 // The decoder spends leftover bits on nonzero bins from DC upwards. A slightly
@@ -1526,12 +1543,7 @@ fn refined_error(ws: &PerceptualWorkspace, cutoff: usize, level: f32, mut spare:
         .zip(ws.q_abs[..cutoff].iter().rev())
     {
         let x = f64::from(sample.unsigned_abs()) * level;
-        let mut reconstructed = f64::from(q);
-        if q != 0 && spare > 0 {
-            let down = u64::from(sample.unsigned_abs()) * level_q30 < (u64::from(q) << 30);
-            reconstructed += if down { -0.25 } else { 0.25 };
-            spare -= 1;
-        }
+        let reconstructed = refined_magnitude(sample.unsigned_abs(), q, level_q30, &mut spare);
         error += (x - reconstructed).powi(2);
     }
     error / (level * level)
@@ -1559,6 +1571,7 @@ fn refine_winning_offset(
         cutoff: 4,
         symbol_flag: 1,
         init_bn_wire: 0,
+        spare: 0,
     });
     let extra = refinement_steps(ebuffer);
     let last = (win.offset_size + extra).min(511);
@@ -1598,27 +1611,170 @@ fn refine_winning_offset(
                 best_score = score;
                 // The four-bit predictor is already in every long-frame header.
                 // Keep the scale ranking, but use spare bits when they reduce error.
-                let bn = match shorter {
+                let (bits, bn) = match shorter {
                     Some((cost, next))
                         if extra > 0
                             && enc_pixel_size_bits - bits < nz_count as i32
                             && refined_error(ws, win.cutoff, lvl, enc_pixel_size_bits - cost)
                                 < score =>
                     {
-                        next
+                        (cost, next)
                     }
-                    _ => bn,
+                    _ => (bits, bn),
                 };
                 best_probe = WinnerParams {
                     offset_size: probe_off,
                     cutoff: win.cutoff,
                     symbol_flag: flag,
                     init_bn_wire: bn,
+                    spare: enc_pixel_size_bits - bits,
                 };
             }
         }
     }
     best_probe
+}
+
+struct QuantizedChannel {
+    params: WinnerParams,
+    valid: usize,
+    nonzero: usize,
+}
+
+// Extra bits refine the next nonzero bins, even if their magnitudes didn't
+// change. Compare the whole suffix before and after removing the masking gains.
+fn reduces_quantization_error(
+    ws: &PerceptualWorkspace,
+    enc: &EncoderWorkspace,
+    shifts: &[i32],
+    original: &[u32],
+    level: f32,
+    first: usize,
+    mut saved: i32,
+) -> bool {
+    let mut shaped = 0.0;
+    let mut unshaped = 0.0;
+    let level_q30 = (level * (1 << 30) as f32) as u64;
+    let level = f64::from(level);
+    let offsets = &enc.segment_setting.segment_offset;
+    for (band, &shift) in offsets.windows(2).zip(shifts) {
+        let mut delta = 0.0;
+        for bin in band[0].max(first)..band[1].min(original.len()) {
+            let i = original.len() - 1 - bin;
+            let q = ws.q_abs[i];
+            let old = original[i];
+            if old == q && (q == 0 || saved == 0) {
+                continue;
+            }
+            let sample = ws.shifted_mdct[bin].unsigned_abs();
+            let x = f64::from(sample) * level;
+            let value = refined_magnitude(sample, q, level_q30, &mut saved);
+            delta += (x - value).powi(2) - (x - f64::from(old)).powi(2);
+        }
+        if delta != 0.0 {
+            let gain = fixed_power2_for_sft(&enc.power_of_2_tbl, shift);
+            shaped += delta;
+            unshaped += delta / f64::from(gain).powi(2);
+        }
+    }
+    shaped < 0.0 && unshaped < 0.0
+}
+
+fn quantize_winner(
+    ws: &mut PerceptualWorkspace,
+    enc: &mut EncoderWorkspace,
+    arith: &mut arith::EncoderBase,
+    params: WinnerParams,
+    shifts: Option<&[i32]>,
+) -> QuantizedChannel {
+    let cutoff = params.cutoff;
+    let level = enc.level_table.level(params.offset_size);
+    let quantize = |ws: &mut PerceptualWorkspace| {
+        quantize_shifted_bins(
+            &ws.shifted_mdct,
+            cutoff,
+            enc.pixel_num as usize,
+            level,
+            &mut ws.q_abs,
+            &mut ws.log_q,
+        )
+    };
+    let (valid, nonzero) = quantize(ws);
+    let mut result = QuantizedChannel {
+        params,
+        valid,
+        nonzero,
+    };
+    // Keep the original quantizer on cold starts and abrupt rises.
+    let Some(shifts) = shifts else {
+        return result;
+    };
+    if !matches!(enc.khz, 44_100 | 48_000) || enc.pixel_num != 240 || params.spare >= nonzero as i32
+    {
+        return result;
+    }
+
+    let mut backup = [0; 240];
+    let original = &mut backup[..cutoff];
+    original.copy_from_slice(&ws.q_abs[..cutoff]);
+    let mut skip = params.spare;
+    let mut first = 0;
+    let mut candidate_nz = nonzero;
+    let mut changed = false;
+    for i in (cutoff - valid..cutoff).rev() {
+        let q = original[i];
+        if q == 0 {
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
+            first = cutoff - i;
+            continue;
+        }
+        // At a power of two, rounding down can save a residual bit.
+        if !q.is_power_of_two() {
+            continue;
+        }
+        // Keep the top pair and isolated tones. The lower neighbour has
+        // already been processed, so it may no longer support this bin.
+        if q == 1
+            && (i < cutoff - valid + 2
+                || i + 1 == cutoff
+                || (original[i - 1] == 0 && ws.q_abs[i + 1] == 0))
+        {
+            continue;
+        }
+        let x = f64::from(ws.shifted_mdct[cutoff - 1 - i].unsigned_abs()) * f64::from(level);
+        // Rounding down adds 1 + 2(x - q) to squared error in step units.
+        if x < f64::from(q) - 0.45 {
+            ws.q_abs[i] = q - 1;
+            ws.log_q[i] -= 1 << 7;
+            candidate_nz -= usize::from(q == 1);
+            changed = true;
+        }
+    }
+    if !changed {
+        return result;
+    }
+
+    let bits = measure_lossy_channel_bits(
+        ws,
+        enc,
+        arith,
+        cutoff,
+        valid,
+        candidate_nz,
+        (params.symbol_flag, params.init_bn_wire),
+    );
+    if bits.is_some_and(|cost| {
+        let saved = enc.enc_pixel_size_bits - cost - params.spare;
+        saved > 0 && reduces_quantization_error(ws, enc, shifts, original, level, first, saved)
+    }) {
+        result.nonzero = candidate_nz;
+    } else {
+        quantize(ws);
+    }
+    result
 }
 
 /// Writes final quantized symbols and arithmetic parameters into `ebuffer` and packs
@@ -1629,22 +1785,18 @@ fn write_quant_state_and_pack<F>(
     enc_arith_s: &mut arith::EncoderBase,
     data_l_out: &mut [u32],
     channel: usize,
-    win: WinnerParams,
+    quantized: QuantizedChannel,
     pack_fn: F,
 ) -> i32
 where
     F: FnOnce(&mut EncoderWorkspace, &mut arith::EncoderBase, &mut BitOutputter, i32) -> i32,
 {
     let pixel_num = ebuffer.pixel_num as usize;
-    let lvl = ebuffer.level_table.level(win.offset_size);
-    let (final_valid, final_nz) = quantize_shifted_bins(
-        &ws.shifted_mdct,
-        win.cutoff,
-        pixel_num,
-        lvl,
-        &mut ws.q_abs,
-        &mut ws.log_q,
-    );
+    let QuantizedChannel {
+        params: win,
+        valid: final_valid,
+        nonzero: final_nz,
+    } = quantized;
     split_residuals(
         ws,
         ebuffer,
@@ -1765,7 +1917,7 @@ where
     let mut cutoff_eff = dynamic_cutoff(ebuffer);
     let bpb = (enc_pixel_size_byte as f32 * 8.0) / (cutoff_eff.max(1) as f32);
 
-    let targets = compute_perceptual_target(ws, ebuffer, channel, bpb, strength);
+    let (targets, use_history) = compute_perceptual_target(ws, ebuffer, channel, bpb, strength);
     let first_idx = beam_search_adm(
         &ebuffer.segment_setting,
         active_bands,
@@ -1817,7 +1969,17 @@ where
         enc_pixel_size_bits,
         search,
     );
-    write_quant_state_and_pack(ws, ebuffer, enc_arith_s, data_l_out, channel, win, pack_fn)
+    let shifts = use_history.then_some(&data_sft[..s_num]);
+    let quantized = quantize_winner(ws, ebuffer, enc_arith_s, win, shifts);
+    write_quant_state_and_pack(
+        ws,
+        ebuffer,
+        enc_arith_s,
+        data_l_out,
+        channel,
+        quantized,
+        pack_fn,
+    )
 }
 
 #[cfg(test)]
@@ -2066,6 +2228,49 @@ mod tests {
             let search = bisect_offset_size(&mut ws, &mut enc, &mut arith, 0, 240, 240, budget);
             let win = refine_winning_offset(&mut ws, &mut enc, &mut arith, 0, 240, budget, search);
             assert_eq!((win.offset_size, win.init_bn_wire), (3, 9), "{bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn refinement_trades_a_half_step_only_for_lower_error() {
+        let mut enc = EncoderWorkspace::new(48000, 50, 240, 960, 48);
+        assert_eq!(enc.reset(50, 48000, 24, 2, 80), 0);
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        let mut arith = arith::EncoderBase::default();
+        let budget = enc.enc_pixel_size_bits;
+        // At step 8, bin 176 is equidistant from 0 and 8. Dropping it frees
+        // one bit beyond the three already paid for, moving bin 3 from 16 to 18.
+        ws.shifted_mdct[..180].fill(16);
+        ws.shifted_mdct[176] = 4;
+        for (sample, retained) in [(18, 0), (16, 1), (17, 1)] {
+            ws.shifted_mdct[3] = sample;
+            let search = bisect_offset_size(&mut ws, &mut enc, &mut arith, 0, 180, 240, budget);
+            let win = refine_winning_offset(&mut ws, &mut enc, &mut arith, 0, 240, budget, search);
+            let result = quantize_winner(&mut ws, &mut enc, &mut arith, win, Some(&[0; MAX_BANDS]));
+            assert_eq!(result.nonzero, 179 + retained);
+            assert_eq!(
+                (ws.q_abs[3], ws.log_q[3]),
+                (retained as u32, retained as i32 * 128)
+            );
+        }
+    }
+
+    #[test]
+    fn refinement_requires_lower_error_in_both_domains() {
+        let mut enc = EncoderWorkspace::new(48000, 50, 240, 960, 48);
+        assert_eq!(enc.reset(50, 48000, 24, 2, 80), 0);
+        let mut ws = PerceptualWorkspace::new(240, 4800);
+        ws.configure(48000, 240, &enc.segment_setting);
+        let shifts = [0; MAX_BANDS];
+        let mut original = [0u32; 240];
+        original[239] = 8;
+        ws.q_abs[239] = 9;
+        for (sample, expected) in [(70, true), (65, false)] {
+            ws.shifted_mdct[0] = sample;
+            assert_eq!(
+                reduces_quantization_error(&ws, &enc, &shifts, &original, 0.125, 0, 1),
+                expected
+            );
         }
     }
 

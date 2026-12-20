@@ -120,7 +120,7 @@ Run `cargo test --release --test lossy_quality attack_noise_before_onset -- --no
 
 ## Quantizer refinement
 
-For 5 ms frames at 48 kHz, the encoder estimates reconstruction error after the decoder spends the remaining bits on nonzero coefficients. It checks up to two coarser quantizer settings at 80–100 bytes per channel and one at 101–312 bytes. Each candidate must fit the current frame budget. The encoder reuses bit counts from the binary search only for the same channel, cutoff and quantizer offset after testing both symbol flags. It still checks alternate initial values when the frame format allows them.
+For 5 ms frames at 48 kHz, the encoder estimates reconstruction error after the decoder spends the remaining bits on nonzero coefficients. It checks up to two coarser quantizer settings at 80–100 bytes per channel and one at 101–312 bytes. Each candidate must fit the current frame budget. On established 44.1/48 kHz history, it may trade a lower-boundary quantization step for exact spare-bit refinement only when both shaped and unshaped error decrease. The first frame and transient rises keep the original quantizer. The encoder reuses bit counts from the binary search only for the same channel, cutoff and quantizer offset after testing both symbol flags. It still checks alternate initial values when the frame format allows them.
 
 ## Verification
 
