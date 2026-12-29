@@ -1,0 +1,152 @@
+diff --git a/spa/plugins/bluez5/a2dp-codec-lhdc.c b/spa/plugins/bluez5/a2dp-codec-lhdc.c
+index e954eea..478002f 100644
+--- a/spa/plugins/bluez5/a2dp-codec-lhdc.c
++++ b/spa/plugins/bluez5/a2dp-codec-lhdc.c
+@@ -136,6 +136,7 @@ struct impl {
+ 	uint32_t max_bitrate_bps;
+ 	uint32_t current_bitrate_bps;
+ 	uint32_t backoff_threshold_bps;
++	bool abr_queue_reduced;
+ #else
+ 	uint32_t min_bitrate_index;
+ 	uint32_t max_bitrate_index;
+@@ -1210,6 +1211,7 @@ static int codec_abr_process(void *data, size_t unsent)
+ 						this->min_bitrate_bps, do_severe);
+
+ 				if (set_abr_bitrate_bps(this, next_bps) == 0) {
++					this->abr_queue_reduced = true;
+ 					abr_backoff_increase(this);
+ 					this->backoff_threshold_bps =
+ 						SPA_MIN(this->backoff_threshold_bps, prev_bps);
+@@ -1319,6 +1321,11 @@ static int codec_reduce_bitpool(void *data)
+ 	if (!this->abr_enabled)
+ 		return -ENOTSUP;
+
++#ifdef HAVE_LHDCV5_BITRATE_BPS
++	/* The send can fail after queue feedback already lowered the next packet. */
++	if (!this->lossless && this->abr_queue_reduced)
++		return (int)(this->current_bitrate_bps / 1000u);
++#endif
+ 	this->abr_up_us = 0;
+ 	this->abr_down_us = 0;
+ 	this->abr_severe_us = 0;
+@@ -1326,7 +1333,9 @@ static int codec_reduce_bitpool(void *data)
+ #ifdef HAVE_LHDCV5_BITRATE_BPS
+ 	if (this->current_bitrate_bps > this->min_bitrate_bps) {
+ 		uint32_t prev_bps = this->current_bitrate_bps;
+-		uint32_t next_bps = abr_step_down_bps(prev_bps, this->min_bitrate_bps, false);
++		/* A blocked send needs a faster response than queue growth. */
++		uint32_t next_bps = abr_step_down_bps(prev_bps, this->min_bitrate_bps,
++				!this->lossless);
+ 		int res = set_abr_bitrate_bps(this, next_bps);
+ 		if (res < 0)
+ 			return res;
+@@ -1355,6 +1364,9 @@ static int codec_start_encode(void *data,
+
+ 	this->rtp = NULL;
+ 	this->payload = NULL;
++#ifdef HAVE_LHDCV5_BITRATE_BPS
++	this->abr_queue_reduced = false;
++#endif
+
+ 	if (dst == NULL || dst_size <= header_size)
+ 		return -EINVAL;
+diff --git a/spa/plugins/bluez5/test-a2dp-codec-lhdc.c b/spa/plugins/bluez5/test-a2dp-codec-lhdc.c
+index 8eafa1b..4cbcae7 100644
+--- a/spa/plugins/bluez5/test-a2dp-codec-lhdc.c
++++ b/spa/plugins/bluez5/test-a2dp-codec-lhdc.c
+@@ -326,6 +326,7 @@ static void test_abr_thresholds_and_cooldown(void)
+ 	step_packets(&ctx, 52, pkt_1000k * 13);
+ 	CHECK(bitrate_in_tier(ctx.kbps, 1000));
+ 	step_packets(&ctx, 1, pkt_1000k * 13);
++	CHECK(a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec) == 916);
+ 	encode_one_packet(&ctx, NULL, NULL);
+ 	CHECK(bitrate_in_tier(ctx.kbps, 900));
+
+@@ -630,17 +631,28 @@ static void test_aimd_thresholds_drop_and_cooldown(void)
+ 	CHECK(ctx.kbps >= 55 && ctx.kbps <= 72);
+ 	close_codec(&ctx);
+
+-	/* EAGAIN reduce_bitpool drops ~8.3% immediately and returns positive kbps */
++	/* A failed send needs the severe step even if the queue filter is cold. */
+ 	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
+ 	encode_one_packet(&ctx, NULL, NULL);
+ 	CHECK(ctx.kbps >= 970);
+ 	ret = a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec);
+-	CHECK(ret >= 890 && ret <= 940);
++	CHECK(ret == 833);
+ 	encode_one_packet(&ctx, NULL, NULL);
+-	CHECK(ctx.kbps >= 890 && ctx.kbps <= 940);
++	CHECK(ctx.kbps >= 830 && ctx.kbps <= 837);
+ 	close_codec(&ctx);
+ }
+
++static void feed_moderate_backlog(struct test_ctx *ctx)
++{
++	size_t packet_bytes;
++	int blocks;
++	uint32_t before = encode_one_packet(ctx, &packet_bytes, &blocks);
++	size_t unsent = (packet_bytes * 65000) / (ctx->block_us * (uint32_t)blocks);
++
++	step_until_kbps_le(ctx, 800000ULL, unsent, before - 20);
++	CHECK(ctx->kbps < before);
++}
++
+ static void test_aimd_smooth_climb_and_selective_backoff(void)
+ {
+ 	a2dp_lhdc_v5_t conf = make_conf(LHDC_V5_SAMPLING_FREQ_48000,
+@@ -653,12 +665,11 @@ static void test_aimd_smooth_climb_and_selective_backoff(void)
+ 	encode_one_packet(&ctx, &pkt_1000k, NULL);
+
+ 	/*
+-	 * Trigger 3 drops via reduce_bitpool:
++	 * Trigger three moderate drops:
+ 	 * 1000k -> ~917k -> ~840k -> ~770k; backoff_threshold = ~840k, interval = 30 s.
+ 	 */
+-	CHECK(a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec) > 880);
+-	CHECK(a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec) > 810);
+-	CHECK(a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec) > 740);
++	for (int i = 0; i < 3; i++)
++		feed_moderate_backlog(&ctx);
+ 	encode_one_packet(&ctx, NULL, NULL);
+ 	CHECK(ctx.kbps >= 740 && ctx.kbps <= 795);
+
+@@ -715,14 +726,14 @@ static void test_aimd_smooth_climb_and_selective_backoff(void)
+ 	 */
+ 	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
+ 	encode_one_packet(&ctx, NULL, NULL);
+-	CHECK(a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec) > 880);
++	feed_moderate_backlog(&ctx);
+ 	step_until_kbps_ge(&ctx, 6000000ULL, 0, 935);
+ 	step_until_kbps_ge(&ctx, 6000000ULL, 0, 960);
+ 	step_until_kbps_ge(&ctx, 6000000ULL, 0, 988);
+ 	step_until_kbps_ge(&ctx, 16000000ULL, 0, 998);
+ 	/* Hold at 1000k for 10.5 s so 10 s -> 5 s decay triggers */
+ 	step_until_us(&ctx, 10500000ULL, 0);
+-	CHECK(a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec) > 880);
++	feed_moderate_backlog(&ctx);
+ 	step_until_kbps_ge(&ctx, 6000000ULL, 0, 935);
+ 	step_until_kbps_ge(&ctx, 6000000ULL, 0, 960);
+ 	step_until_kbps_ge(&ctx, 6000000ULL, 0, 988);
+@@ -1168,10 +1179,11 @@ static void test_abr_burst_smoothing_and_severe_window(void)
+ 	 * From ema=0, a single 100 ms spike yields ema=25 ms (<= 30 ms safe band)
+ 	 * so climb progress is preserved rather than aborted.
+ 	 */
+-	CHECK(a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec) > 0);
+ #ifdef HAVE_LHDCV5_BITRATE_BPS
++	feed_moderate_backlog(&ctx);
+ 	step_until_us(&ctx, 4500000ULL, 0);
+ #else
++	CHECK(a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec) > 0);
+ 	step_until_us(&ctx, 14500000ULL, 0);
+ #endif
+ 	step_packets(&ctx, 1, pkt_1000k * 20);
+@@ -1236,7 +1248,7 @@ static void test_abr_fpp_and_header_wire_layout(void)
+ 	last_ret = 1000;
+ 	for (int i = 0; i < 20 && last_ret > 260; i++)
+ 		last_ret = a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec);
+-	CHECK(last_ret >= 230 && last_ret <= 270);
++	CHECK(last_ret == 229);
+ 	low_kbps = (uint32_t)last_ret;
+ #else
+ 	for (int i = 0; i < 5; i++)

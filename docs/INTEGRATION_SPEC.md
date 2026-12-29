@@ -210,6 +210,8 @@ The [firmware trace](https://github.com/gimgiwer/realme-buds-air8-pro-firmware/b
 
 The [PipeWire media sink](https://github.com/PipeWire/pipewire/blob/9badfb1aab321279029797b7881e4cb4e87e8493/spa/plugins/bluez5/media-sink.c#L844-L885) passes unsent bytes to a codec's feedback callback. The Rust [AUTO controller](#rust-auto-policy) needs queued packets. Supply a separate estimate of usable LHDC bit/s after transport overhead for capacity feedback. Use one controller per stream and report each measurement once.
 
+The experimental `feat/lhdc5-lossless` branch has its own continuous bitrate controller. At `8af729230ccf2bc58cd4d27baa4ef1cb2d18aa9c`, the optional patch applies the severe lossy reduction after a failed send and skips a second cut when queue feedback already lowered the rate for that packet. The patch retains the affected PipeWire files' MIT license. [PipeWire patch](../contrib/pipewire/lhdc-abr-send-backoff.patch)
+
 A lossless-aware source must opt in as well as verify the receiver: select mutually supported rate/depth and lossless flags, leave unsupported AR/JAS/META/LARC features clear, and budget a complete frame at the selected tier. Keep RAW disabled for the initial test. RAW uses separate length-based framing and can require a larger packet than compressed lossless. Do not infer a lossless tier from the peer’s lossy bitrate field.
 
 ### 3.2 Frame size and transport budget
