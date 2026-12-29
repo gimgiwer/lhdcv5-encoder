@@ -210,9 +210,23 @@ The [firmware trace](https://github.com/gimgiwer/realme-buds-air8-pro-firmware/b
 
 The [PipeWire media sink](https://github.com/PipeWire/pipewire/blob/9badfb1aab321279029797b7881e4cb4e87e8493/spa/plugins/bluez5/media-sink.c#L844-L885) passes unsent bytes to a codec's feedback callback. The Rust [AUTO controller](#rust-auto-policy) needs queued packets. Supply a separate estimate of usable LHDC bit/s after transport overhead for capacity feedback. Use one controller per stream and report each measurement once.
 
-The experimental `feat/lhdc5-lossless` branch has its own continuous bitrate controller. At `8af729230ccf2bc58cd4d27baa4ef1cb2d18aa9c`, the optional patch applies the severe lossy reduction after a failed send and skips a second cut when queue feedback already lowered the rate for that packet. The patch retains the affected PipeWire files' MIT license. [PipeWire patch](../contrib/pipewire/lhdc-abr-send-backoff.patch)
-
 A lossless-aware source must opt in as well as verify the receiver: select mutually supported rate/depth and lossless flags, leave unsupported AR/JAS/META/LARC features clear, and budget a complete frame at the selected tier. Keep RAW disabled for the initial test. RAW uses separate length-based framing and can require a larger packet than compressed lossless. Do not infer a lossless tier from the peer’s lossy bitrate field.
+
+### Experimental PipeWire ABR
+
+The `feat/lhdc5-lossless` branch has its own continuous bitrate controller. The MIT-licensed patch targets `8af729230ccf2bc58cd4d27baa4ef1cb2d18aa9c`. It applies the severe lossy reduction after a blocked send. If queue feedback already reduced the bitrate for that packet, the controller keeps that rate. [PipeWire patch](../contrib/pipewire/lhdc-abr-send-backoff.patch)
+
+From a PipeWire worktree at that commit, set `encoder_repo` to the path of your `lhdcv5-encoder` checkout. Install the encoder so Meson can find `lhdcv5.pc` and the continuous bitrate setter, then build and test the plugin.
+
+```sh
+git apply --check "$encoder_repo/contrib/pipewire/lhdc-abr-send-backoff.patch"
+git apply "$encoder_repo/contrib/pipewire/lhdc-abr-send-backoff.patch"
+meson setup build-lhdc -Dbluez5=enabled -Dbluez5-codec-lhdc=enabled -Dtests=enabled
+meson compile -C build-lhdc spa-codec-bluez5-lhdc test-a2dp-codec-lhdc
+meson test -C build-lhdc test-a2dp-codec-lhdc --print-errorlogs
+```
+
+Replace `libspa-codec-bluez5-lhdc.so` in the overlay already used by WirePlumber. Preserve the previous library for rollback. On a WirePlumber-managed desktop, `systemctl --user restart wireplumber.service` reloads the plugin and briefly interrupts playback. Reconnect the headset and use `wpctl inspect @DEFAULT_AUDIO_SINK@` to check `api.bluez5.codec = "lhdc_v5"`. The build tests cover the congestion callbacks and encoded packet sizes. Use playback on the target headset to assess multipoint dropouts.
 
 ### 3.2 Frame size and transport budget
 

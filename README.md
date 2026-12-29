@@ -77,7 +77,9 @@ sed -e 's|@prefix@|/usr|g' \
 
 Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `includedir`, and `lhdcv5.pc` into `pkgconfig`.
 
-On Arch Linux, `paru -Bi packaging/arch` builds and installs the library from this repository's `main` branch. The package includes the shared library, C header, and pkg-config metadata. [Arch package recipe](packaging/arch/PKGBUILD)
+On Arch Linux, run `paru -Bi packaging/arch` from the repository root to build and install the library from `main`. The package includes the shared library, C header, and pkg-config metadata. If an earlier manual install left files in `/usr`, check who owns them with `pacman -Qo` and back up unmanaged files before replacing them. [Arch package recipe](packaging/arch/PKGBUILD)
+
+The experimental continuous ABR controller is part of the PipeWire codec plugin. Apply and build the matching plugin patch separately. After installing the library or plugin, restart WirePlumber and reconnect the headset to load the new files. [PipeWire ABR build and verification](docs/INTEGRATION_SPEC.md#experimental-pipewire-abr)
 
 ### C ABI overview
 
