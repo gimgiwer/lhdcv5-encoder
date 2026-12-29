@@ -94,7 +94,7 @@ pub struct AbrVbrState {
     pub abr_default_bitrate_inx: u32,
     pub abr_max_bitrate_inx: u32,
     pub up_bitrate_cnt: u32,
-    previous_capacity_limit: Option<u32>,
+    capacity_recovery_limit: Option<u32>,
     budgeted_promotion: Option<(u32, u32)>,
     pub dn_bitrate_cnt: u32,
     pub dn_bitrate_sum: u32,
@@ -122,7 +122,7 @@ impl AbrVbrState {
             abr_default_bitrate_inx: LHDC_ENC_IN_QUALITY_LOW,
             abr_max_bitrate_inx: LHDC_ENC_IN_QUALITY_MAX_BITRATE,
             up_bitrate_cnt: 0,
-            previous_capacity_limit: None,
+            capacity_recovery_limit: None,
             budgeted_promotion: None,
             dn_bitrate_cnt: 0,
             dn_bitrate_sum: 0,
@@ -156,7 +156,7 @@ impl AbrVbrState {
 
     pub fn reset_abr_counters(&mut self) {
         self.up_bitrate_cnt = 0;
-        self.previous_capacity_limit = None;
+        self.capacity_recovery_limit = None;
         self.budgeted_promotion = None;
         self.dn_bitrate_cnt = 0;
         self.dn_bitrate_sum = 0;
@@ -1326,6 +1326,18 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
         // Back off a pending promotion before the current packet flushes.
         target = target.min(backoff);
         abr.up_bitrate_cnt = 0;
+        abr.capacity_recovery_limit = None;
+    }
+    if budget.is_some() {
+        if abr
+            .capacity_recovery_limit
+            .is_none_or(|observed| observed / step <= current / step)
+        {
+            abr.capacity_recovery_limit = None;
+            abr.up_bitrate_cnt = 0;
+        }
+    } else if abr.capacity_recovery_limit.take().is_some() {
+        abr.up_bitrate_cnt = 0;
     }
     let clean_low = queue_len == 0 && current >= low;
     let ready_ceiling = if budget.is_some() {
@@ -1352,14 +1364,18 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
     }
     if queue_len == 0 && has_headroom(current) {
         let (wait, next) = if budget.is_some() {
-            // Allow one payload step of jitter, but never jump to an isolated high estimate.
-            let previous = abr.previous_capacity_limit.unwrap_or(current);
-            let confirmed = if limit / step > previous / step + 1 {
-                previous.max(current)
-            } else {
+            // Time spent with a small margin cannot authorize a large increase.
+            let lowest = abr
+                .capacity_recovery_limit
+                .map_or(limit, |observed| limit.min(observed));
+            abr.capacity_recovery_limit = Some(lowest);
+            // One payload step of jitter is harmless at the confirmed rate.
+            let confirmed = if limit / step <= lowest / step + 1 {
                 limit
+            } else {
+                lowest
             };
-            let fast = current < low || (current > mid && confirmed - current >= current / 12);
+            let fast = current < low || (current > mid && lowest - current >= current / 12);
             let wait = if fast {
                 ABR_RECOVERY_TICKS
             } else {
@@ -1394,14 +1410,20 @@ fn adjust_lossy(lhdc: &mut Parameters, queue_len: u32, budget: Option<u64>) -> R
         if abr.up_bitrate_cnt >= wait {
             target = next;
             abr.up_bitrate_cnt = 0;
+            abr.capacity_recovery_limit = None;
         }
     }
-    abr.up_bitrate_cnt = if queue_len == 0 && (has_headroom(target) || waiting) {
+    let recovering = queue_len == 0 && has_headroom(target);
+    if !recovering || budget.is_none() {
+        abr.capacity_recovery_limit = None;
+    } else if abr.capacity_recovery_limit.is_none() {
+        abr.capacity_recovery_limit = Some(limit);
+    }
+    abr.up_bitrate_cnt = if recovering || (queue_len == 0 && waiting && budget.is_none()) {
         abr.up_bitrate_cnt + 1
     } else {
         0
     };
-    abr.previous_capacity_limit = budget.map(|_| limit);
     if target != current {
         lhdcv5_encoder_set_bitrate_bps(lhdc, target)?;
     }

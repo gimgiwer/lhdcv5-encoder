@@ -3269,10 +3269,32 @@ fn a_capacity_spike_cannot_borrow_the_small_increase_timer() {
     for _ in 0..200 {
         ctx.adjust_bitrate_with_capacity(0, 800_000).unwrap();
     }
-    ctx.adjust_bitrate_with_capacity(0, 1_000_000).unwrap();
-    assert_eq!(ctx.last_bitrate(), 774);
+    for _ in 0..2 {
+        ctx.adjust_bitrate_with_capacity(0, 1_000_000).unwrap();
+        assert_eq!(ctx.last_bitrate(), 774);
+    }
+    for _ in 0..99 {
+        ctx.adjust_bitrate_with_capacity(0, 1_000_000).unwrap();
+    }
+    // A full interval of modest headroom only authorizes the modest increase.
+    assert_eq!(packet(&mut ctx, 665).unwrap().len(), 500);
     ctx.adjust_bitrate_with_capacity(0, 640_000).unwrap();
     assert_eq!(packet(&mut ctx, 665).unwrap().len(), 400);
+}
+
+#[test]
+fn capacity_recovery_starts_with_capacity_feedback() {
+    let mut ctx = packet_context(LHDC_QUALITY_AUTO, 1000, true);
+    ctx.set_bitrate_bps(774_400).unwrap();
+    for _ in 0..200 {
+        ctx.adjust_bitrate(0).unwrap();
+    }
+    for _ in 0..100 {
+        ctx.adjust_bitrate_with_capacity(0, 880_000).unwrap();
+        assert_eq!(ctx.last_bitrate(), 774);
+    }
+    ctx.adjust_bitrate_with_capacity(0, 880_000).unwrap();
+    assert_eq!(ctx.last_bitrate(), 877);
 }
 
 #[test]

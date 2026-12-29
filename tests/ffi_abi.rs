@@ -2113,7 +2113,11 @@ fn ffi_capacity_recovery_needs_room_for_a_complete_channel_pair() {
                         assert_eq!(tick(high_budget), baseline);
                         assert_eq!(
                             tick(high_budget),
-                            if add_pair { faster } else { baseline },
+                            if add_pair && prior_ticks == 299 {
+                                baseline + 2
+                            } else {
+                                baseline
+                            },
                             "{sr} Hz, {packet_frames} frames, {prior_ticks} prior reports"
                         );
                         // A short optimistic excursion must not consume a full recovery window.
