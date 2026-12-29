@@ -2918,7 +2918,7 @@ fn ffi_set_bitrate_bps_midstream_fpp_switch_and_lossless_threshold() {
     }
 
     // 5. set_max_bitrate(LOW) clears lossless_status after set_bitrate_bps(1_000_000);
-    //    AUTO mode with is_lless_on == 0 keeps lossless_status == 0 on set_max_bitrate(HIGH2)
+    //    AUTO mode with lossless disabled keeps lossless_status == 0 on set_max_bitrate(HIGH2)
     let gcap = HandleGuard::new();
     unsafe {
         assert_eq!(
@@ -2972,7 +2972,7 @@ fn ffi_set_bitrate_bps_midstream_fpp_switch_and_lossless_threshold() {
             ),
             LHDC_FRET_SUCCESS
         );
-        // Set ABR default to HIGH5 (1400k) and re-select AUTO: target_bitrate_bps=1_400_000, quality_status=AUTO, is_lless_on=0
+        // Set ABR default to HIGH5 (1400k) and re-select AUTO while lossless remains disabled.
         assert_eq!(
             lhdcv5BT_set_abr_default_bitrate_inx(gauto.as_ptr(), LHDC_QUALITY_HIGH5),
             LHDC_FRET_SUCCESS
@@ -2991,7 +2991,7 @@ fn ffi_set_bitrate_bps_midstream_fpp_switch_and_lossless_threshold() {
             LHDC_FRET_SUCCESS
         );
         assert_eq!(status, 0);
-        // Now set_max_bitrate(HIGH2=1100k) actually hits target_bitrate_bps > upd_max_bps (:843) and clamps to 1100 while keeping is_lless_on=0
+        // set_max_bitrate(HIGH2=1100k) clamps the target while lossless remains disabled.
         assert_eq!(
             lhdcv5BT_set_max_bitrate(gauto.as_ptr(), LHDC_QUALITY_HIGH2),
             LHDC_FRET_SUCCESS

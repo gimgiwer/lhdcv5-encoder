@@ -294,7 +294,7 @@ impl Context {
     }
 
     pub fn lossless_status(&self) -> u32 {
-        self.enc.abr.is_lless_on
+        u32::from(self.enc.lhdc_enc.lossless_on)
     }
 
     pub fn set_lossless_raw_enable(&mut self, enabled: bool) -> Result<()> {
@@ -306,7 +306,7 @@ impl Context {
     }
 
     pub fn lossless_raw_enabled(&self) -> u32 {
-        self.enc.abr.is_lless_raw
+        u32::from(self.enc.lhdc_enc.lossless_raw)
     }
 
     pub fn set_current_mtu(&mut self, mtu: u32) -> Result<()> {

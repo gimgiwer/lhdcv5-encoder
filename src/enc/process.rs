@@ -575,6 +575,30 @@ fn encoded_data_encrypt(encoded_data: &mut [u32]) {
     bytes[..8].copy_from_slice(&scrambled);
 }
 
+fn encode_lossy_channel_and_encrypt(
+    perceptual_ws: &mut PerceptualWorkspace,
+    ebuffer: &mut EncoderWorkspace,
+    enc_arith_s: &mut arith::EncoderBase,
+    ch_words: &mut [u32],
+    channel: usize,
+    ch_pcm: &[i32],
+) -> bool {
+    if encode_lossy_channel(
+        perceptual_ws,
+        ebuffer,
+        enc_arith_s,
+        ch_words,
+        channel,
+        ch_pcm,
+        1.0,
+    ) < 0
+    {
+        return false;
+    }
+    encoded_data_encrypt(ch_words);
+    true
+}
+
 pub fn lhdc_enc_encode(
     input_buffer_top: &mut [i32],
     output_buffer_top: &mut [u8],
@@ -695,20 +719,18 @@ pub fn lhdc_enc_encode(
         if ch_lossless[ch] {
             ctx.ebuffer.fdata_ch_buffer[ch].has_prev_frame = false;
         } else if !raw_fits_mtu {
-            if encode_lossy_channel(
+            let encoded = encode_lossy_channel_and_encrypt(
                 &mut ctx.perceptual_ws,
                 &mut ctx.ebuffer,
                 &mut ctx.enc_arith_s,
                 ch_words,
                 ch,
                 ch_pcm,
-                1.0,
-            ) < 0
-            {
+            );
+            if !encoded {
                 *output_frame_size = 0;
                 return;
             }
-            encoded_data_encrypt(ch_words);
         }
     }
     ctx.ebuffer.frame_count += 1;
@@ -745,20 +767,17 @@ pub fn lhdc_enc_encode(
                     } else {
                         &mut ctx.encoded_data_ch1[..]
                     };
-                    if encode_lossy_channel(
+                    if !encode_lossy_channel_and_encrypt(
                         &mut ctx.perceptual_ws,
                         &mut ctx.ebuffer,
                         &mut ctx.enc_arith_s,
                         ch_words,
                         ch,
                         &input_buffer_top[pixel_num * ch..pixel_num * (ch + 1)],
-                        1.0,
-                    ) < 0
-                    {
+                    ) {
                         *output_frame_size = 0;
                         return;
                     }
-                    encoded_data_encrypt(ch_words);
                 }
             }
         } else {

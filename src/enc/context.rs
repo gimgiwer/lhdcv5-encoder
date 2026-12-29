@@ -104,10 +104,8 @@ impl Context {
         let max_frame_size = khz_max * ms_max / 10000;
         let max_frame_size_10ms = max_frame_size * 10;
 
-        let mult = match ms_max {
-            50 => 20,
-            _ => panic!("Bad ms_max (should be impossible) {ms_max}"),
-        };
+        // `ms_max` was validated above. The only supported frame duration is 5 ms.
+        let mult = 20;
         let max_frequency_repeating = khz_max * mult / 10_000;
         let max_lossy_umem8_len = 2
             * (if max_frame_size_10ms > 960 {
