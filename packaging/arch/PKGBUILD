@@ -1,0 +1,41 @@
+# Maintainer: gimgiwer
+pkgname=lhdcv5-encoder-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='LHDC v5 Bluetooth encoder library from Git'
+arch=('x86_64' 'aarch64')
+url='https://github.com/gimgiwer/lhdcv5-encoder'
+license=('GPL-3.0-or-later' 'Apache-2.0' 'BSD-3-Clause')
+depends=('gcc-libs' 'glibc')
+makedepends=('git' 'rust')
+provides=('liblhdcv5' 'lhdcv5')
+conflicts=('liblhdcv5' 'lhdcv5')
+options=('!debug')
+source=("lhdcv5-encoder::git+${url}.git#branch=main")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/lhdcv5-encoder"
+  local version
+  version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+  printf '%s.r%s.g%s\n' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd "$srcdir/lhdcv5-encoder"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$srcdir/lhdcv5-encoder"
+  install -Dm755 target/release/liblhdcv5.so "$pkgdir/usr/lib/liblhdcv5.so"
+  install -Dm644 include/lhdcv5BT.h "$pkgdir/usr/include/lhdcv5/lhdcv5BT.h"
+  install -d "$pkgdir/usr/lib/pkgconfig"
+  sed -e 's|@prefix@|/usr|g' \
+      -e 's|@exec_prefix@|${prefix}|g' \
+      -e 's|@libdir@|${prefix}/lib|g' \
+      -e 's|@includedir@|${prefix}/include/lhdcv5|g' \
+      -e "s|@VERSION@|${pkgver%%.r*}|g" \
+      lhdcv5.pc.in > "$pkgdir/usr/lib/pkgconfig/lhdcv5.pc"
+  install -Dm644 THIRD_PARTY_NOTICES "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES"
+}

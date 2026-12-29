@@ -77,6 +77,8 @@ sed -e 's|@prefix@|/usr|g' \
 
 Install `target/release/liblhdcv5.so` into `libdir`, `include/lhdcv5BT.h` into `includedir`, and `lhdcv5.pc` into `pkgconfig`.
 
+On Arch Linux, `paru -Bi packaging/arch` builds and installs the library from this repository's `main` branch. The package includes the shared library, C header, and pkg-config metadata. [Arch package recipe](packaging/arch/PKGBUILD)
+
 ### C ABI overview
 
 [`include/lhdcv5BT.h`](include/lhdcv5BT.h) documents handle lifetime and buffer requirements. Serialize calls on each handle and do not use it after freeing it. Handle creation tries to register a global Rust logger using `RUST_LOG` and `RUST_LOG_STYLE`; an existing logger is left in place.
