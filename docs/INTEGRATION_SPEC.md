@@ -216,6 +216,8 @@ A lossless-aware source must opt in as well as verify the receiver: select mutua
 
 The `feat/lhdc5-lossless` branch has its own continuous bitrate controller. The MIT-licensed patch targets `8af729230ccf2bc58cd4d27baa4ef1cb2d18aa9c`. It applies the severe lossy reduction after a blocked send. If queue feedback already reduced the bitrate for that packet, the controller keeps that rate. [PipeWire patch](../contrib/pipewire/lhdc-abr-send-backoff.patch)
 
+For lossy 48 kHz AUTO with a write MTU of at most 679 bytes and a ceiling above 500 kbps, the plugin starts at 500 kbps. At MTU 667 or 679, the first packet carries two 5 ms frames in 642 bytes including headers. Below the last congestion threshold, the controller can increase the target by 1/40 of the ceiling each second. It waits at least five seconds of safe queue before a step that increases packet frequency. At the congestion threshold it uses the longer adaptive backoff. Sustained congestion can trigger a reduction during startup. After a reduction, the controller waits 500 ms before another queue-driven cut.
+
 From a PipeWire worktree at that commit, set `encoder_repo` to the path of your `lhdcv5-encoder` checkout. Install the encoder so Meson can find `lhdcv5.pc` and the continuous bitrate setter, then build and test the plugin.
 
 ```sh

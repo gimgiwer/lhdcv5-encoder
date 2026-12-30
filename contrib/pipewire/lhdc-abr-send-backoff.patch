@@ -1,8 +1,18 @@
 diff --git a/spa/plugins/bluez5/a2dp-codec-lhdc.c b/spa/plugins/bluez5/a2dp-codec-lhdc.c
-index e954eea..478002f 100644
+index e954eea..39b4fb1 100644
 --- a/spa/plugins/bluez5/a2dp-codec-lhdc.c
 +++ b/spa/plugins/bluez5/a2dp-codec-lhdc.c
-@@ -136,6 +136,7 @@ struct impl {
+@@ -33,6 +33,9 @@
+ #define LHDCV5_LOSSLESS_96K_MIN_ENCODER_MTU 1692
+
+ #define LHDCV5_PACKET_HEADER_BYTES	(sizeof(struct rtp_header) + sizeof(struct lhdc_media_payload))
++#define LHDCV5_ABR_SMALL_WRITE_MTU	679u
++#define LHDCV5_ABR_PROBE_START_BPS	500000u
++#define LHDCV5_ABR_PROBE_INTERVAL_US	1000000ULL
+ #define LHDCV5_ABR_UP_INTERVAL_MIN_US	(5000ULL * 1000ULL)
+ #define LHDCV5_ABR_UP_INTERVAL_MAX_US	(30000ULL * 1000ULL)
+ #define LHDCV5_ABR_UP_BACKOFF_STEP_US	(10000ULL * 1000ULL)
+@@ -136,6 +139,7 @@ struct impl {
  	uint32_t max_bitrate_bps;
  	uint32_t current_bitrate_bps;
  	uint32_t backoff_threshold_bps;
@@ -10,7 +20,54 @@ index e954eea..478002f 100644
  #else
  	uint32_t min_bitrate_index;
  	uint32_t max_bitrate_index;
-@@ -1210,6 +1211,7 @@ static int codec_abr_process(void *data, size_t unsent)
+@@ -808,6 +812,15 @@ static void update_packet_estimate_for_bps(struct impl *this, uint32_t bitrate_b
+ 	this->abr_has_actual_wire = false;
+ }
+
++#ifdef HAVE_LHDCV5_BITRATE_BPS
++static bool abr_probe_link(const struct impl *this)
++{
++	return this->abr_enabled && !this->lossless && this->rate == 48000 &&
++		this->encoder_mtu + LHDCV5_PACKET_HEADER_BYTES <= LHDCV5_ABR_SMALL_WRITE_MTU &&
++		this->max_bitrate_bps > LHDCV5_ABR_PROBE_START_BPS;
++}
++#endif
++
+ static void *codec_init(const struct media_codec *codec, uint32_t flags,
+ 		void *config, size_t config_len, const struct spa_audio_info *info,
+ 		void *props, size_t mtu)
+@@ -937,6 +950,7 @@ static void *codec_init(const struct media_codec *codec, uint32_t flags,
+ 	this->encoder_mtu = encoder_mtu;
+ 	this->block_duration_us = SPA_MAX(1u,
+ 			(uint32_t)(((uint64_t)block_samples * 1000000ULL) / rate));
++	this->abr_cooldown_us = LHDCV5_ABR_DOWN_COOLDOWN_US;
+ #ifdef HAVE_LHDCV5_BITRATE_BPS
+ 	{
+ 		uint32_t min_kbps = 0;
+@@ -960,6 +974,14 @@ static void *codec_init(const struct media_codec *codec, uint32_t flags,
+ 		this->backoff_threshold_bps = UINT32_MAX;
+ 		this->abr_enabled = quality == LHDC_QUALITY_AUTO &&
+ 				min_bitrate_bps < max_bitrate_bps;
++		/* Start low enough to pack two 5 ms frames when the MTU allows. */
++		if (abr_probe_link(this)) {
++			if (lhdcv5BT_set_bitrate_bps(this->lhdc, LHDCV5_ABR_PROBE_START_BPS)
++					!= LHDC_FRET_SUCCESS)
++				goto error;
++			this->current_bitrate_bps = LHDCV5_ABR_PROBE_START_BPS;
++			this->abr_cooldown_us = 0;
++		}
+ 	}
+ #else
+ 	this->abr_enabled = quality == LHDC_QUALITY_AUTO &&
+@@ -989,7 +1011,6 @@ static void *codec_init(const struct media_codec *codec, uint32_t flags,
+ #endif
+ 	}
+ 	this->abr_up_interval_us = LHDCV5_ABR_UP_INTERVAL_MIN_US;
+-	this->abr_cooldown_us = LHDCV5_ABR_DOWN_COOLDOWN_US;
+ 	return this;
+
+ error:
+@@ -1210,6 +1231,7 @@ static int codec_abr_process(void *data, size_t unsent)
  						this->min_bitrate_bps, do_severe);
 
  				if (set_abr_bitrate_bps(this, next_bps) == 0) {
@@ -18,7 +75,25 @@ index e954eea..478002f 100644
  					abr_backoff_increase(this);
  					this->backoff_threshold_bps =
  						SPA_MIN(this->backoff_threshold_bps, prev_bps);
-@@ -1319,6 +1321,11 @@ static int codec_reduce_bitpool(void *data)
+@@ -1232,6 +1254,17 @@ static int codec_abr_process(void *data, size_t unsent)
+ 			required_up_us = next_bps >= this->backoff_threshold_bps ?
+ 					this->abr_up_interval_us :
+ 					LHDCV5_ABR_UP_INTERVAL_MIN_US;
++			if (abr_probe_link(this) && next_bps < this->backoff_threshold_bps) {
++				uint32_t packet_bytes, current_blocks, next_blocks;
++
++				estimate_packet_layout(this, this->current_bitrate_bps, false,
++						&packet_bytes, &current_blocks);
++				estimate_packet_layout(this, next_bps, false,
++						&packet_bytes, &next_blocks);
++				/* Give the link time to settle before sending packets more often. */
++				if (next_blocks >= current_blocks)
++					required_up_us = LHDCV5_ABR_PROBE_INTERVAL_US;
++			}
+
+ 			this->abr_up_us += dt_us;
+ 			if (this->abr_up_us >= required_up_us) {
+@@ -1319,6 +1352,11 @@ static int codec_reduce_bitpool(void *data)
  	if (!this->abr_enabled)
  		return -ENOTSUP;
 
@@ -30,7 +105,7 @@ index e954eea..478002f 100644
  	this->abr_up_us = 0;
  	this->abr_down_us = 0;
  	this->abr_severe_us = 0;
-@@ -1326,7 +1333,9 @@ static int codec_reduce_bitpool(void *data)
+@@ -1326,7 +1364,9 @@ static int codec_reduce_bitpool(void *data)
  #ifdef HAVE_LHDCV5_BITRATE_BPS
  	if (this->current_bitrate_bps > this->min_bitrate_bps) {
  		uint32_t prev_bps = this->current_bitrate_bps;
@@ -41,7 +116,7 @@ index e954eea..478002f 100644
  		int res = set_abr_bitrate_bps(this, next_bps);
  		if (res < 0)
  			return res;
-@@ -1355,6 +1364,9 @@ static int codec_start_encode(void *data,
+@@ -1355,6 +1395,9 @@ static int codec_start_encode(void *data,
 
  	this->rtp = NULL;
  	this->payload = NULL;
@@ -52,7 +127,7 @@ index e954eea..478002f 100644
  	if (dst == NULL || dst_size <= header_size)
  		return -EINVAL;
 diff --git a/spa/plugins/bluez5/test-a2dp-codec-lhdc.c b/spa/plugins/bluez5/test-a2dp-codec-lhdc.c
-index 8eafa1b..4cbcae7 100644
+index 8eafa1b..d10007f 100644
 --- a/spa/plugins/bluez5/test-a2dp-codec-lhdc.c
 +++ b/spa/plugins/bluez5/test-a2dp-codec-lhdc.c
 @@ -326,6 +326,7 @@ static void test_abr_thresholds_and_cooldown(void)
@@ -63,13 +138,67 @@ index 8eafa1b..4cbcae7 100644
  	encode_one_packet(&ctx, NULL, NULL);
  	CHECK(bitrate_in_tier(ctx.kbps, 900));
 
-@@ -630,17 +631,28 @@ static void test_aimd_thresholds_drop_and_cooldown(void)
+@@ -574,6 +575,43 @@ static uint64_t step_until_kbps_ge(struct test_ctx *ctx, uint64_t max_us,
+ 	return elapsed_us;
+ }
+
++static void test_aimd_small_mtu_startup(void)
++{
++	a2dp_lhdc_v5_t conf = make_conf(LHDC_V5_SAMPLING_FREQ_48000,
++			LHDC_V5_MIN_BITRATE_64K, LHDC_V5_MAX_BITRATE_1000K,
++			LHDC_V5_BIT_FMT_24, LHDC_V5_FEATURE_LL);
++	struct test_ctx ctx;
++	size_t bytes;
++	int blocks;
++
++	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 667, NULL);
++	encode_one_packet(&ctx, &bytes, &blocks);
++	CHECK(bitrate_in_tier(ctx.kbps, 500));
++	CHECK(blocks == 2 && bytes == 642);
++	step_until_us(&ctx, 3000000ULL, 0);
++	step_until_us(&ctx, 100000ULL, bytes * 5);
++	step_until_us(&ctx, 3000000ULL, 0);
++	CHECK(ctx.kbps == 502);
++	step_until_kbps_ge(&ctx, 2300000ULL, 0, 520);
++	step_until_kbps_ge(&ctx, 21000000ULL, 0, 1000);
++	encode_one_packet(&ctx, &bytes, &blocks);
++	CHECK(blocks == 1 && bytes == 640);
++	close_codec(&ctx);
++
++	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
++	encode_one_packet(&ctx, &bytes, &blocks);
++	CHECK(blocks == 2 && bytes == 642);
++	step_until_kbps_le(&ctx, 100000ULL, bytes * 15, 420);
++	CHECK(ctx.kbps >= 410);
++	step_until_us(&ctx, 400000ULL, bytes * 15);
++	CHECK(ctx.kbps >= 410);
++	step_until_kbps_ge(&ctx, 1500000ULL, 0, 430);
++	step_until_kbps_ge(&ctx, 4000000ULL, 0, 490);
++	step_until_us(&ctx, 5000000ULL, 0);
++	CHECK(ctx.kbps < 502);
++	close_codec(&ctx);
++}
++
+ static void test_aimd_thresholds_drop_and_cooldown(void)
+ {
+ 	a2dp_lhdc_v5_t conf = make_conf(LHDC_V5_SAMPLING_FREQ_48000,
+@@ -585,7 +623,7 @@ static void test_aimd_thresholds_drop_and_cooldown(void)
+ 	uint32_t prev_kbps;
+ 	int ret;
+
+-	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
++	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 1005, NULL);
+ 	CHECK(ctx.block_bytes == 240 * 2 * 3);
+
+ 	for (int k = 0; k < 3; k++) {
+@@ -630,17 +668,28 @@ static void test_aimd_thresholds_drop_and_cooldown(void)
  	CHECK(ctx.kbps >= 55 && ctx.kbps <= 72);
  	close_codec(&ctx);
 
 -	/* EAGAIN reduce_bitpool drops ~8.3% immediately and returns positive kbps */
+-	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
 +	/* A failed send needs the severe step even if the queue filter is cold. */
- 	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
++	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 1005, NULL);
  	encode_one_packet(&ctx, NULL, NULL);
  	CHECK(ctx.kbps >= 970);
  	ret = a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec);
@@ -95,7 +224,12 @@ index 8eafa1b..4cbcae7 100644
  static void test_aimd_smooth_climb_and_selective_backoff(void)
  {
  	a2dp_lhdc_v5_t conf = make_conf(LHDC_V5_SAMPLING_FREQ_48000,
-@@ -653,12 +665,11 @@ static void test_aimd_smooth_climb_and_selective_backoff(void)
+@@ -649,16 +698,15 @@ static void test_aimd_smooth_climb_and_selective_backoff(void)
+ 	struct test_ctx ctx;
+ 	size_t pkt_1000k = 0;
+
+-	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
++	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 1005, NULL);
  	encode_one_packet(&ctx, &pkt_1000k, NULL);
 
  	/*
@@ -111,9 +245,12 @@ index 8eafa1b..4cbcae7 100644
  	encode_one_packet(&ctx, NULL, NULL);
  	CHECK(ctx.kbps >= 740 && ctx.kbps <= 795);
 
-@@ -715,14 +726,14 @@ static void test_aimd_smooth_climb_and_selective_backoff(void)
+@@ -713,16 +761,16 @@ static void test_aimd_smooth_climb_and_selective_backoff(void)
+ 	 * holding 10 s at ceiling decays 10 -> 5 s and resets threshold, so a new
+ 	 * drop sets interval to 15 s (not 20 s).
  	 */
- 	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
+-	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
++	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 1005, NULL);
  	encode_one_packet(&ctx, NULL, NULL);
 -	CHECK(a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec) > 880);
 +	feed_moderate_backlog(&ctx);
@@ -128,7 +265,34 @@ index 8eafa1b..4cbcae7 100644
  	step_until_kbps_ge(&ctx, 6000000ULL, 0, 935);
  	step_until_kbps_ge(&ctx, 6000000ULL, 0, 960);
  	step_until_kbps_ge(&ctx, 6000000ULL, 0, 988);
-@@ -1168,10 +1179,11 @@ static void test_abr_burst_smoothing_and_severe_window(void)
+@@ -1073,11 +1121,16 @@ static void test_lossless_3dh5_and_2dh5_fallback(void)
+ 	conf_s24.reserved = LHDC_V5_FEATURE_LLESS_RAW;
+ 	conf_s16.reserved = LHDC_V5_FEATURE_LLESS_RAW;
+
+-	/* 2-DH5 (679 B, encoder_mtu = 665 < 888) falls back to lossy 1000 kbps */
++	/* 2-DH5 (679 B, encoder_mtu = 665 < 888) falls back to lossy AUTO. */
+ 	open_codec(&ctx, &conf_s24, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
+ 	encode_one_packet(&ctx, &pkt, &blocks);
+ 	CHECK(pkt <= 679);
++#ifdef HAVE_LHDCV5_BITRATE_BPS
++	CHECK(bitrate_in_tier(ctx.kbps, 500));
++	CHECK(blocks == 2);
++#else
+ 	CHECK(bitrate_in_tier(ctx.kbps, 1000));
++#endif
+ 	close_codec(&ctx);
+
+ 	/* 3-DH5 (1021 B, encoder_mtu = 1007 >= 888) lifts S24 ceiling to 1500 kbps */
+@@ -1152,7 +1205,7 @@ static void test_abr_burst_smoothing_and_severe_window(void)
+ 	size_t pkt_1000k = 0;
+
+ 	/* Short 150 ms bursts below the 50 ms severe window must not cut 1000 kbps */
+-	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
++	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 1005, NULL);
+ 	encode_one_packet(&ctx, &pkt_1000k, NULL);
+ 	step_until_us(&ctx, 2000000ULL, pkt_1000k * 4);
+ 	step_packets(&ctx, 7, pkt_1000k * 30);
+@@ -1168,10 +1221,11 @@ static void test_abr_burst_smoothing_and_severe_window(void)
  	 * From ema=0, a single 100 ms spike yields ema=25 ms (<= 30 ms safe band)
  	 * so climb progress is preserved rather than aborted.
  	 */
@@ -141,7 +305,26 @@ index 8eafa1b..4cbcae7 100644
  	step_until_us(&ctx, 14500000ULL, 0);
  #endif
  	step_packets(&ctx, 1, pkt_1000k * 20);
-@@ -1236,7 +1248,7 @@ static void test_abr_fpp_and_header_wire_layout(void)
+@@ -1188,7 +1242,7 @@ static void test_abr_burst_smoothing_and_severe_window(void)
+ 	 * Severe queue (150 ms from ema=20 ms) crosses 100 ms on packet 4:
+ 	 * 45 ms severe (packets 4..12) still holds, packet 13 (50 ms) triggers drop.
+ 	 */
+-	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
++	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 1005, NULL);
+ 	encode_one_packet(&ctx, &pkt_1000k, NULL);
+ 	step_until_us(&ctx, 2000000ULL, pkt_1000k * 4);
+ 	step_packets(&ctx, 12, pkt_1000k * 30);
+@@ -1228,6 +1282,9 @@ static void test_abr_fpp_and_header_wire_layout(void)
+ 	 * immediately on bitrate change.
+ 	 */
+ 	open_codec(&ctx, &conf, SPA_AUDIO_FORMAT_S24, 48000, 679, NULL);
++#ifdef HAVE_LHDCV5_BITRATE_BPS
++	step_until_kbps_ge(&ctx, 25000000ULL, 0, 1000);
++#endif
+ 	encode_one_packet(&ctx, &pkt_1000k, &blks);
+ 	CHECK(blks == 1);
+ 	CHECK(pkt_1000k == 640); /* 14 B RTP+LHDC header + 626 B payload */
+@@ -1236,7 +1293,7 @@ static void test_abr_fpp_and_header_wire_layout(void)
  	last_ret = 1000;
  	for (int i = 0; i < 20 && last_ret > 260; i++)
  		last_ret = a2dp_codec_lhdc_v5.reduce_bitpool(ctx.codec);
@@ -150,3 +333,11 @@ index 8eafa1b..4cbcae7 100644
  	low_kbps = (uint32_t)last_ret;
  #else
  	for (int i = 0; i < 5; i++)
+@@ -1305,6 +1362,7 @@ int main(void)
+ 	a2dp_codec_lhdc_v5.set_log(&test_logger);
+
+ #ifdef HAVE_LHDCV5_BITRATE_BPS
++	test_aimd_small_mtu_startup();
+ 	test_aimd_thresholds_drop_and_cooldown();
+ 	test_aimd_smooth_climb_and_selective_backoff();
+ 	test_aimd_mtu_and_rate_ceilings();
